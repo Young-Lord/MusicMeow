@@ -4,7 +4,7 @@
     "jadx-ai-mcp-server": {
       "type": "local",
       "command": ["jadx-ai-mcp-server"],
-      "enabled": true,
+      "enabled": false,
     },
   },
 }

@@ -186,8 +186,11 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
             }
 
             screen == AppScreen.ScopedSongs -> {
-                viewModel.clearSelections()
-                screen = AppScreen.Home
+                if (uiState.selectionMode) {
+                    viewModel.clearSelections()
+                } else {
+                    screen = AppScreen.Home
+                }
             }
 
             screen != AppScreen.Home -> {
@@ -733,7 +736,7 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                             }
                         },
                         onRenameSong = { songId, newName -> viewModel.renameSingleSongFile(songId, newName) },
-                        onDeleteSong = { songId -> viewModel.deleteSongFile(songId) },
+                        onDeleteSong = { songId -> viewModel.deleteSongById(songId) },
                         onShareSong = { song ->
                             val uri = android.content.ContentUris.withAppendedId(
                                 android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id
@@ -810,6 +813,7 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                 }
                 val sortedScopedSongs = sortSongs(scopedSongs, uiState.sortOption)
                 val scopedSongIds = sortedScopedSongs.map { song -> song.id }.toSet()
+                val selectedScopedCount = uiState.selectedSongIds.count { songId -> scopedSongIds.contains(songId) }
                 LaunchedEffect(scopedSongsListState.firstVisibleItemIndex, sortedScopedSongs) {
                     if (scopedSongsListState.isScrollInProgress) {
                         return@LaunchedEffect
@@ -832,12 +836,18 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                     title = scopedSongsTitle,
                     songs = sortedScopedSongs,
                     selected = uiState.selectedSongIds,
+                    selectedCount = selectedScopedCount,
                     listState = scopedSongsListState,
                     selectionMode = uiState.selectionMode,
+                    showBatchActions = uiState.selectionMode || uiState.settings.alwaysShowBatchButtons,
                     onBack = {
-                        viewModel.clearSelections()
-                        screen = AppScreen.Home
+                        if (uiState.selectionMode) {
+                            viewModel.clearSelections()
+                        } else {
+                            screen = AppScreen.Home
+                        }
                     },
+                    onClearSelection = viewModel::clearSelections,
                     onSelectAll = { viewModel.selectAllSongsInScope(scopedSongIds) },
                     onInvertSelection = { viewModel.invertSongSelectionInScope(scopedSongIds) },
                     onSongClick = { song ->
@@ -861,7 +871,7 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                         }
                     },
                     onRenameSong = { songId, newName -> viewModel.renameSingleSongFile(songId, newName) },
-                    onDeleteSong = { songId -> viewModel.deleteSongFile(songId) },
+                    onDeleteSong = { songId -> viewModel.deleteSongById(songId) },
                     onShareSong = { song ->
                         val uri = android.content.ContentUris.withAppendedId(
                             android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id
@@ -872,7 +882,12 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
                         context.startActivity(Intent.createChooser(intent, "Share"))
-                    }
+                    },
+                    onAutoMatch = { showAutoMatchDialog = true },
+                    onFilenameTools = { showFilenameToolDialog = true },
+                    onCorrect = { showCorrectDialog = true },
+                    onBatchEdit = { screen = AppScreen.BatchEdit },
+                    onBatchDelete = { showBatchDeleteDialog = true }
                 )
             }
 

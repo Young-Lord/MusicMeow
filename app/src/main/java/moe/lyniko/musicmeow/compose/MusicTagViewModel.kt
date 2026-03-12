@@ -564,18 +564,38 @@ class MusicTagViewModel(
             return
         }
 
+        deleteSongsByIds(selectedIds)
+    }
+
+    fun deleteSongById(songId: Long) {
+        val song = uiState.value.songs.firstOrNull { it.id == songId }
+        if (song == null) {
+            showMessage("Song not found")
+            return
+        }
+
+        deleteSongsByIds(setOf(songId))
+    }
+
+    private fun deleteSongsByIds(songIds: Set<Long>) {
+        if (songIds.isEmpty()) {
+            return
+        }
+
         viewModelScope.launch {
             _uiState.update { state -> state.copy(isLoading = true) }
-            val selectedSongs = uiState.value.songs.filter { song -> selectedIds.contains(song.id) }
+            val selectedSongs = uiState.value.songs.filter { song -> songIds.contains(song.id) }
             val touchedPaths = linkedSetOf<String>()
             var successCount = 0
             var failedCount = 0
+            var relatedDeletedCount = 0
 
             selectedSongs.forEach { song ->
                 runCatching {
                     deleteSongFileInternal(song, touchedPaths)
-                }.onSuccess {
+                }.onSuccess { relatedDeleted ->
                     successCount += 1
+                    relatedDeletedCount += relatedDeleted
                 }.onFailure {
                     failedCount += 1
                 }
@@ -589,9 +609,10 @@ class MusicTagViewModel(
             }
 
             clearSelections()
+            val relatedSuffix = if (relatedDeletedCount == 0) "" else " (+ $relatedDeletedCount related files)"
             val failedSuffix = if (failedCount == 0) "" else " ($failedCount failed)"
             when {
-                successCount > 0 -> showMessage("Deleted $successCount files$failedSuffix")
+                successCount > 0 -> showMessage("Deleted $successCount files$relatedSuffix$failedSuffix")
                 failedCount > 0 -> showMessage("No files deleted$failedSuffix")
                 else -> showMessage("No files deleted")
             }
@@ -1278,49 +1299,6 @@ class MusicTagViewModel(
         }
     }
 
-    fun deleteSongFile(songId: Long) {
-        val song = uiState.value.songs.firstOrNull { it.id == songId }
-        if (song == null) {
-            showMessage("Song not found")
-            return
-        }
-        viewModelScope.launch {
-            _uiState.update { state -> state.copy(isLoading = true) }
-            runCatching {
-                val context: android.content.Context = getApplication()
-                val songFile = File(song.path)
-                val directFile = repository.resolveDirectFilePublic(song.path)
-                val fileToDelete = directFile ?: songFile
-
-                // Find and delete associated LRC file
-                val lrcFile = findAssociatedLrcFile(fileToDelete)
-                lrcFile?.delete()
-
-                // Delete the audio file
-                if (fileToDelete.exists()) {
-                    if (!fileToDelete.delete()) {
-                        throw java.io.IOException("Unable to delete file")
-                    }
-                }
-
-                // Remove from MediaStore
-                val mediaUri = android.content.ContentUris.withAppendedId(
-                    android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id
-                )
-                context.contentResolver.delete(mediaUri, null, null)
-
-                // Scan to update MediaStore
-                repository.scanSongs(context, listOf(song.path))
-            }.onSuccess {
-                refreshLibrary()
-                showMessage("File deleted")
-            }.onFailure { error ->
-                showMessage("Delete failed: ${error.message ?: "Unknown error"}")
-            }
-            _uiState.update { state -> state.copy(isLoading = false) }
-        }
-    }
-
     private enum class MoveOutcome {
         Moved,
         Skipped
@@ -1384,14 +1362,19 @@ class MusicTagViewModel(
         }
     }
 
-    private fun deleteSongFileInternal(song: SongItem, touchedPaths: MutableSet<String>) {
+    private fun deleteSongFileInternal(song: SongItem, touchedPaths: MutableSet<String>): Int {
         val context: android.content.Context = getApplication()
         val songFile = File(song.path)
         val directFile = repository.resolveDirectFilePublic(song.path)
         val fileToDelete = directFile ?: songFile
 
         val lrcFile = findAssociatedLrcFile(fileToDelete)
-        lrcFile?.delete()
+        var relatedDeletedCount = 0
+        if (lrcFile != null && lrcFile.exists()) {
+            if (lrcFile.delete()) {
+                relatedDeletedCount += 1
+            }
+        }
 
         if (fileToDelete.exists()) {
             if (!fileToDelete.delete()) {
@@ -1404,6 +1387,7 @@ class MusicTagViewModel(
         )
         context.contentResolver.delete(mediaUri, null, null)
         touchedPaths += song.path
+        return relatedDeletedCount
     }
 
     private fun findAssociatedLrcFile(audioFile: File): File? {

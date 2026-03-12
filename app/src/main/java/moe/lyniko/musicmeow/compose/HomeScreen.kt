@@ -2,6 +2,7 @@ package moe.lyniko.musicmeow.compose
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Edit
@@ -70,6 +72,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
@@ -132,7 +135,15 @@ fun HomeScreen(
 
     val currentIndex = visibleTabs.indexOf(uiState.activeTab).coerceAtLeast(0)
 
-    Column(modifier = modifier.fillMaxSize()) {
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { change, _ ->
+                    change.consume()
+                }
+            }
+    ) {
         TabRow(selectedTabIndex = currentIndex) {
             visibleTabs.forEach { tab ->
                 Tab(
@@ -510,9 +521,12 @@ fun ScopedSongsScreen(
     title: String,
     songs: List<SongItem>,
     selected: Set<Long>,
+    selectedCount: Int,
     listState: LazyListState,
     selectionMode: Boolean,
+    showBatchActions: Boolean,
     onBack: () -> Unit,
+    onClearSelection: () -> Unit,
     onSelectAll: () -> Unit,
     onInvertSelection: () -> Unit,
     onSongClick: (SongItem) -> Unit,
@@ -520,16 +534,37 @@ fun ScopedSongsScreen(
     onPlaySong: (SongItem) -> Unit,
     onRenameSong: (Long, String) -> Unit,
     onDeleteSong: (Long) -> Unit,
-    onShareSong: (SongItem) -> Unit
+    onShareSong: (SongItem) -> Unit,
+    onAutoMatch: () -> Unit,
+    onFilenameTools: () -> Unit,
+    onCorrect: () -> Unit,
+    onBatchEdit: () -> Unit,
+    onBatchDelete: () -> Unit
 ) {
     val firstVisibleIndex = listState.firstVisibleItemIndex
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(title) },
+                title = {
+                    Text(
+                        text = if (selectionMode) {
+                            "$selectedCount selected"
+                        } else {
+                            title
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    if (selectionMode) {
+                        IconButton(onClick = onClearSelection) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear selection")
+                        }
+                    } else {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
                     }
                 },
                 actions = {
@@ -543,6 +578,20 @@ fun ScopedSongsScreen(
                     }
                 }
             )
+        },
+        floatingActionButton = {
+            if (showBatchActions) {
+                BatchActionFab(
+                    showCutAction = false,
+                    showDeleteAction = true,
+                    onAutoMatch = onAutoMatch,
+                    onFilenameTools = onFilenameTools,
+                    onCorrect = onCorrect,
+                    onBatchEdit = onBatchEdit,
+                    onBatchCut = {},
+                    onBatchDelete = onBatchDelete
+                )
+            }
         }
     ) { paddingValues ->
         LazyColumn(
