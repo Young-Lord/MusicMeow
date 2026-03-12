@@ -158,7 +158,6 @@ class MusicTagViewModel(
                 currentFolder = folder
             )
         }
-        openFolder(uiState.value.currentFolder)
     }
 
     fun onPermissionChanged(granted: Boolean) {
