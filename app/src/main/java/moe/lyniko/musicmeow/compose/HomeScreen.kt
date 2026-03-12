@@ -702,7 +702,8 @@ private fun ArtistTab(
 
 @Composable
 fun BatchActionFab(
-    showFileActions: Boolean,
+    showCutAction: Boolean,
+    showDeleteAction: Boolean,
     onAutoMatch: () -> Unit,
     onFilenameTools: () -> Unit,
     onCorrect: () -> Unit,
@@ -747,7 +748,7 @@ fun BatchActionFab(
                     onBatchEdit()
                 }
             )
-            if (showFileActions) {
+            if (showCutAction) {
                 DropdownMenuItem(
                     text = { Text("Cut") },
                     onClick = {
@@ -755,6 +756,8 @@ fun BatchActionFab(
                         onBatchCut()
                     }
                 )
+            }
+            if (showDeleteAction) {
                 DropdownMenuItem(
                     text = { Text("Delete") },
                     onClick = {

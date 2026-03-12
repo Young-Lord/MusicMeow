@@ -692,7 +692,8 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                             )
                         } else if (uiState.selectionMode || uiState.settings.alwaysShowBatchButtons) {
                             BatchActionFab(
-                                showFileActions = uiState.activeTab == HomeTab.Folder,
+                                showCutAction = uiState.activeTab == HomeTab.Folder,
+                                showDeleteAction = true,
                                 onAutoMatch = { showAutoMatchDialog = true },
                                 onFilenameTools = { showFilenameToolDialog = true },
                                 onCorrect = { showCorrectDialog = true },

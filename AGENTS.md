@@ -18,7 +18,7 @@ Namespace: `moe.lyniko.musicmeow`
 # Install to device over ADB
 adb devices
 # If there is only one device connected, use the connected device; else if no device is connected, try connecting with:
-# adb connect 192.168.31.136
+# adb connect 192.168.31.104
 adb install -r app/build/outputs/apk/default/debug/app-default-debug.apk
 ```
 
