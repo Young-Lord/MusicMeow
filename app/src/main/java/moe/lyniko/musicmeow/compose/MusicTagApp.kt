@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
@@ -156,6 +157,7 @@ import moe.lyniko.musicmeow.compose.model.SettingsState
 import moe.lyniko.musicmeow.compose.model.SongItem
 import moe.lyniko.musicmeow.compose.model.SortOption
 import moe.lyniko.musicmeow.compose.model.TextConvertMode
+import moe.lyniko.musicmeow.compose.model.WEB_SEARCH_SOURCES
 import moe.lyniko.musicmeow.compose.model.WebSearchTarget
 import moe.lyniko.musicmeow.compose.model.WebTagCandidate
 import moe.lyniko.musicmeow.compose.data.DeviceMusicRepository
@@ -236,6 +238,8 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
     var showFilenameToolDialog by rememberSaveable { mutableStateOf(false) }
     var showAutoMatchDialog by rememberSaveable { mutableStateOf(false) }
     var showCorrectDialog by rememberSaveable { mutableStateOf(false) }
+    var showBatchDeleteDialog by rememberSaveable { mutableStateOf(false) }
+    var showWebTagConfigDialog by rememberSaveable { mutableStateOf(false) }
     var overflowExpanded by rememberSaveable { mutableStateOf(false) }
     var detailLoadToken by rememberSaveable { mutableLongStateOf(0L) }
 
@@ -258,7 +262,9 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
         showFilenameToolDialog,
         showAutoMatchDialog,
         showCorrectDialog,
+        showBatchDeleteDialog,
         uiState.selectionMode,
+        uiState.pendingCutSongIds,
         uiState.activeTab,
         uiState.searchQuery,
         uiState.currentFolder,
@@ -268,10 +274,12 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
             showFilenameToolDialog ||
             showAutoMatchDialog ||
             showCorrectDialog ||
+            showBatchDeleteDialog ||
             overflowExpanded ||
             screen != AppScreen.Home ||
             searchMode ||
             uiState.selectionMode ||
+            uiState.pendingCutSongIds.isNotEmpty() ||
             (uiState.activeTab == HomeTab.Folder && uiState.currentFolder != "/") ||
             viewModel.canNavigateBackInHome()
     }
@@ -282,6 +290,7 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
             showFilenameToolDialog -> showFilenameToolDialog = false
             showAutoMatchDialog -> showAutoMatchDialog = false
             showCorrectDialog -> showCorrectDialog = false
+            showBatchDeleteDialog -> showBatchDeleteDialog = false
             overflowExpanded -> overflowExpanded = false
 
             screen == AppScreen.WebSearch -> {
@@ -312,6 +321,10 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
             searchMode -> {
                 searchMode = false
                 viewModel.setSearchQuery("")
+            }
+
+            uiState.pendingCutSongIds.isNotEmpty() -> {
+                viewModel.cancelCutSelection()
             }
 
             uiState.selectionMode -> {
@@ -631,7 +644,9 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                     visibleHomeAlbums,
                     visibleHomeArtists
                 ) {
-                    if (!uiState.selectionMode) {
+                    if (uiState.pendingCutSongIds.isNotEmpty()) {
+                        "Cut: ${uiState.pendingCutSongIds.size}"
+                    } else if (!uiState.selectionMode) {
                         "Music Tag"
                     } else {
                         when (uiState.activeTab) {
@@ -711,6 +726,10 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                                     IconButton(onClick = viewModel::clearSelections) {
                                         Icon(Icons.Default.Close, contentDescription = "Clear selection")
                                     }
+                                } else if (uiState.pendingCutSongIds.isNotEmpty()) {
+                                    IconButton(onClick = { viewModel.cancelCutSelection() }) {
+                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Cancel cut")
+                                    }
                                 }
                             },
                             actions = {
@@ -789,12 +808,21 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                         )
                     },
                     floatingActionButton = {
-                        if (uiState.selectionMode || uiState.settings.alwaysShowBatchButtons) {
+                        if (uiState.pendingCutSongIds.isNotEmpty() && uiState.activeTab == HomeTab.Folder) {
+                            ExtendedFloatingActionButton(
+                                text = { Text("Paste") },
+                                icon = { Icon(Icons.Default.ContentPaste, contentDescription = null) },
+                                onClick = { viewModel.pasteCutSelection(uiState.currentFolder) }
+                            )
+                        } else if (uiState.selectionMode || uiState.settings.alwaysShowBatchButtons) {
                             BatchActionFab(
+                                showFileActions = uiState.activeTab == HomeTab.Folder,
                                 onAutoMatch = { showAutoMatchDialog = true },
                                 onFilenameTools = { showFilenameToolDialog = true },
                                 onCorrect = { showCorrectDialog = true },
-                                onBatchEdit = { screen = AppScreen.BatchEdit }
+                                onBatchEdit = { screen = AppScreen.BatchEdit },
+                                onBatchCut = { viewModel.startCutSelection() },
+                                onBatchDelete = { showBatchDeleteDialog = true }
                             )
                         }
                     }
@@ -881,7 +909,7 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                         },
                         onOpenFolderPath = viewModel::openFolder,
                         onPathCopied = { viewModel.showMessage("Path copied") },
-                        onRefreshCurrentFolder = viewModel::refreshCurrentFolder,
+                        onRefreshCurrentFolder = viewModel::userRefreshLibrary,
                         onRefreshLibrary = viewModel::userRefreshLibrary
                     )
                 }
@@ -1070,6 +1098,7 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                 WebSearchScreen(
                     target = uiState.webSearchTarget,
                     candidates = uiState.webCandidates,
+                    isLoading = uiState.isLoading && uiState.webSearchSongId != null,
                     onBack = {
                         viewModel.clearWebSearch()
                         screen = webReturnScreen
@@ -1077,7 +1106,8 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                     onApply = { candidate ->
                         viewModel.applyWebCandidate(candidate)
                         screen = webReturnScreen
-                    }
+                    },
+                    onEditTagConfig = { showWebTagConfigDialog = true }
                 )
             }
         }
@@ -1089,6 +1119,55 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                 onSortSelected = { option ->
                     viewModel.setSortOption(option)
                     showSortDialog = false
+                }
+            )
+        }
+
+        if (showBatchDeleteDialog) {
+            val selectedSongIdsForBatch = remember(
+                uiState.selectedSongIds,
+                uiState.selectedAlbumIds,
+                uiState.selectedArtistIds,
+                uiState.songs,
+                uiState.artists
+            ) {
+                val resolved = linkedSetOf<Long>()
+                resolved += uiState.selectedSongIds
+                uiState.songs.forEach { song ->
+                    if (uiState.selectedAlbumIds.contains(song.albumId)) {
+                        resolved += song.id
+                    }
+                }
+                uiState.artists
+                    .asSequence()
+                    .filter { artist -> uiState.selectedArtistIds.contains(artist.id) }
+                    .forEach { artist ->
+                        resolved += artist.songIds
+                    }
+                resolved
+            }
+            val selectedSongs = uiState.songs.filter { song -> selectedSongIdsForBatch.contains(song.id) }
+            val deleteTargets = remember(selectedSongs) {
+                buildList {
+                    selectedSongs.forEach { song ->
+                        add(song.path)
+                        val audioFile = File(song.path)
+                        val parent = audioFile.parentFile
+                        if (parent != null) {
+                            val lrcFile = File(parent, "${audioFile.nameWithoutExtension}.lrc")
+                            if (lrcFile.exists() && lrcFile.isFile) {
+                                add(lrcFile.absolutePath)
+                            }
+                        }
+                    }
+                }
+            }
+            DeleteFilesDialog(
+                targets = deleteTargets,
+                onDismiss = { showBatchDeleteDialog = false },
+                onConfirm = {
+                    showBatchDeleteDialog = false
+                    viewModel.deleteSelectedSongs()
                 }
             )
         }
@@ -1116,6 +1195,17 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                 onRun = { config ->
                     viewModel.runBatchAutoMatch(config)
                     showAutoMatchDialog = false
+                }
+            )
+        }
+
+        if (showWebTagConfigDialog) {
+            BatchAutoMatchDialog(
+                initialConfig = uiState.batchAutoMatchConfig,
+                onDismiss = { showWebTagConfigDialog = false },
+                onRun = { config ->
+                    viewModel.updateBatchAutoMatchConfig(config)
+                    showWebTagConfigDialog = false
                 }
             )
         }
@@ -1775,10 +1865,13 @@ private fun ArtistTab(
 
 @Composable
 private fun BatchActionFab(
+    showFileActions: Boolean,
     onAutoMatch: () -> Unit,
     onFilenameTools: () -> Unit,
     onCorrect: () -> Unit,
-    onBatchEdit: () -> Unit
+    onBatchEdit: () -> Unit,
+    onBatchCut: () -> Unit,
+    onBatchDelete: () -> Unit
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     Box {
@@ -1817,6 +1910,22 @@ private fun BatchActionFab(
                     onBatchEdit()
                 }
             )
+            if (showFileActions) {
+                DropdownMenuItem(
+                    text = { Text("Cut") },
+                    onClick = {
+                        expanded = false
+                        onBatchCut()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Delete") },
+                    onClick = {
+                        expanded = false
+                        onBatchDelete()
+                    }
+                )
+            }
         }
     }
 }
@@ -1864,7 +1973,10 @@ private fun SongDetailScreen(
     var edited by remember(song?.id, song?.tag) { mutableStateOf(song?.tag ?: EditableTag()) }
     var webMenuExpanded by rememberSaveable { mutableStateOf(false) }
     var showCoverActionDialog by rememberSaveable { mutableStateOf(false) }
+    var showDiscardDialog by rememberSaveable { mutableStateOf(false) }
+    var showNoChangesDialog by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
+    val isDirty = song != null && isTagModified(edited, song.tag)
     val coverPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
@@ -1882,12 +1994,22 @@ private fun SongDetailScreen(
         }
     }
 
+    BackHandler(enabled = isDirty) {
+        showDiscardDialog = true
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(song?.title ?: "Song not found") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = {
+                        if (isDirty) {
+                            showDiscardDialog = true
+                        } else {
+                            onBack()
+                        }
+                    }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -1927,7 +2049,16 @@ private fun SongDetailScreen(
                         }
                     }
                     IconButton(
-                        onClick = { onSave(edited) },
+                        onClick = {
+                            if (song == null) {
+                                return@IconButton
+                            }
+                            if (!isDirty) {
+                                showNoChangesDialog = true
+                            } else {
+                                onSave(edited)
+                            }
+                        },
                         enabled = song != null
                     ) {
                         Icon(Icons.Default.Check, contentDescription = "Save")
@@ -1968,6 +2099,7 @@ private fun SongDetailScreen(
                 ) {
                     TagEditor(
                         value = edited,
+                        original = song.tag,
                         onValueChange = { edited = it }
                     )
                 }
@@ -2019,6 +2151,40 @@ private fun SongDetailScreen(
             }
         )
     }
+
+    if (showDiscardDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            title = { Text("Discard changes?") },
+            text = { Text("Your edits have not been saved yet.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDiscardDialog = false
+                    onBack()
+                }) {
+                    Text("Discard")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showNoChangesDialog) {
+        AlertDialog(
+            onDismissRequest = { showNoChangesDialog = false },
+            title = { Text("No changes to save") },
+            text = { Text("There are no modifications to save.") },
+            confirmButton = {
+                TextButton(onClick = { showNoChangesDialog = false }) {
+                    Text("OK")
+                }
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -2026,8 +2192,10 @@ private fun SongDetailScreen(
 private fun WebSearchScreen(
     target: WebSearchTarget,
     candidates: List<WebTagCandidate>,
+    isLoading: Boolean,
     onBack: () -> Unit,
-    onApply: (WebTagCandidate) -> Unit
+    onApply: (WebTagCandidate) -> Unit,
+    onEditTagConfig: () -> Unit
 ) {
     Scaffold(
         topBar = {
@@ -2037,11 +2205,37 @@ private fun WebSearchScreen(
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
+                },
+                actions = {
+                    if (target == WebSearchTarget.Tags) {
+                        IconButton(onClick = onEditTagConfig) {
+                            Icon(Icons.Default.Menu, contentDescription = "Tag apply options")
+                        }
+                    }
                 }
             )
         }
     ) { paddingValues ->
-        if (candidates.isEmpty()) {
+        if (isLoading && candidates.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(paddingValues),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator()
+                    Text(
+                        text = "Searching...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else if (candidates.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -2061,6 +2255,10 @@ private fun WebSearchScreen(
                         bytes = candidate.imageBytes,
                         maxDimension = 128
                     )
+                    val hasImageData = candidate.imageBytes != null && candidate.imageBytes.isNotEmpty()
+                    val durationLabel = candidate.durationMs?.takeIf { it > 0L }?.let { duration ->
+                        formatDuration(duration)
+                    }
                     ListItem(
                         headlineContent = { Text(candidate.title) },
                         supportingContent = {
@@ -2074,27 +2272,18 @@ private fun WebSearchScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         },
-                        overlineContent = { Text("Source: ${candidate.source}") },
+                        overlineContent = { Text(candidate.source) },
                         leadingContent = {
-                            if (target == WebSearchTarget.Picture && candidateBitmap != null) {
-                                Image(
-                                    bitmap = candidateBitmap,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(52.dp),
-                                    contentScale = ContentScale.Crop
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .width(18.dp)
-                                        .height(18.dp)
-                                        .background(Color(candidate.accentArgb))
-                                )
-                            }
+                            CoverThumb(
+                                bitmap = candidateBitmap,
+                                hasImageData = hasImageData,
+                                fallbackIcon = Icons.Default.Album,
+                                modifier = Modifier.size(52.dp)
+                            )
                         },
                         trailingContent = {
-                            TextButton(onClick = { onApply(candidate) }) {
-                                Text("Apply")
+                            if (durationLabel != null) {
+                                Text(durationLabel)
                             }
                         },
                         modifier = Modifier.clickable { onApply(candidate) }
@@ -2198,7 +2387,7 @@ private fun BatchEditScreen(
             Spacer(modifier = Modifier.height(8.dp))
             CoverArtSection(
                 coverBytes = when (template.coverArtAction) {
-                    CoverArtAction.Keep -> firstExistingCover
+                    CoverArtAction.Keep -> null
                     CoverArtAction.Replace -> template.coverArtBytes
                     CoverArtAction.Remove -> null
                 },
@@ -3053,7 +3242,7 @@ private fun SourceSelector(
     onSelectedChange: (List<String>) -> Unit,
     onOrderChange: (List<String>) -> Unit
 ) {
-    val allSources = listOf("ID3", "MediaStore", "Web", "iTunes")
+    val allSources = WEB_SEARCH_SOURCES
     val normalizedOrder = remember(orderedSources) {
         val normalized = linkedSetOf<String>()
         orderedSources.forEach { source ->
@@ -3336,6 +3525,45 @@ private fun DeleteFileDialog(
                 Text(audioPath)
                 if (lrcPath != null) {
                     Text(lrcPath)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text("Delete", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun DeleteFilesDialog(
+    targets: List<String>,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    val scrollState = rememberScrollState()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Delete files") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Delete files:")
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp)
+                        .verticalScroll(scrollState),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    targets.forEach { path ->
+                        Text(path, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
         },
@@ -4043,6 +4271,7 @@ private fun selectedListItemColors(isSelected: Boolean) = ListItemDefaults.color
 @Composable
 private fun TagEditor(
     value: EditableTag,
+    original: EditableTag,
     onValueChange: (EditableTag) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -4050,42 +4279,66 @@ private fun TagEditor(
     var charsetDialogCurrentValue by rememberSaveable { mutableStateOf("") }
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        TagFieldWithCharset("Title", value.title, { onValueChange(value.copy(title = it)) }) {
+        TagFieldWithCharset(modifiedLabel("Title", value.title != original.title), value.title, {
+            onValueChange(value.copy(title = it))
+        }) {
             charsetDialogField = "Title"
             charsetDialogCurrentValue = value.title
         }
-        TagFieldWithCharset("Artist", value.artist, { onValueChange(value.copy(artist = it)) }) {
+        TagFieldWithCharset(modifiedLabel("Artist", value.artist != original.artist), value.artist, {
+            onValueChange(value.copy(artist = it))
+        }) {
             charsetDialogField = "Artist"
             charsetDialogCurrentValue = value.artist
         }
-        TagFieldWithCharset("Album", value.album, { onValueChange(value.copy(album = it)) }) {
+        TagFieldWithCharset(modifiedLabel("Album", value.album != original.album), value.album, {
+            onValueChange(value.copy(album = it))
+        }) {
             charsetDialogField = "Album"
             charsetDialogCurrentValue = value.album
         }
-        TagFieldWithCharset("Album Artist", value.albumArtist, { onValueChange(value.copy(albumArtist = it)) }) {
+        TagFieldWithCharset(modifiedLabel("Album Artist", value.albumArtist != original.albumArtist), value.albumArtist, {
+            onValueChange(value.copy(albumArtist = it))
+        }) {
             charsetDialogField = "Album Artist"
             charsetDialogCurrentValue = value.albumArtist
         }
-        TagField("Year", value.year) { onValueChange(value.copy(year = it)) }
-        TagField("Track", value.track) { onValueChange(value.copy(track = it)) }
-        TagField("Disc", value.disc) { onValueChange(value.copy(disc = it)) }
-        TagFieldWithCharset("Genre", value.genre, { onValueChange(value.copy(genre = it)) }) {
+        TagField(modifiedLabel("Year", value.year != original.year), value.year) {
+            onValueChange(value.copy(year = it))
+        }
+        TagField(modifiedLabel("Track", value.track != original.track), value.track) {
+            onValueChange(value.copy(track = it))
+        }
+        TagField(modifiedLabel("Disc", value.disc != original.disc), value.disc) {
+            onValueChange(value.copy(disc = it))
+        }
+        TagFieldWithCharset(modifiedLabel("Genre", value.genre != original.genre), value.genre, {
+            onValueChange(value.copy(genre = it))
+        }) {
             charsetDialogField = "Genre"
             charsetDialogCurrentValue = value.genre
         }
-        TagFieldWithCharset("Composer", value.composer, { onValueChange(value.copy(composer = it)) }) {
+        TagFieldWithCharset(modifiedLabel("Composer", value.composer != original.composer), value.composer, {
+            onValueChange(value.copy(composer = it))
+        }) {
             charsetDialogField = "Composer"
             charsetDialogCurrentValue = value.composer
         }
-        TagFieldWithCharset("Lyricist", value.lyricist, { onValueChange(value.copy(lyricist = it)) }) {
+        TagFieldWithCharset(modifiedLabel("Lyricist", value.lyricist != original.lyricist), value.lyricist, {
+            onValueChange(value.copy(lyricist = it))
+        }) {
             charsetDialogField = "Lyricist"
             charsetDialogCurrentValue = value.lyricist
         }
-        TagFieldWithCharset("Comment", value.comment, { onValueChange(value.copy(comment = it)) }) {
+        TagFieldWithCharset(modifiedLabel("Comment", value.comment != original.comment), value.comment, {
+            onValueChange(value.copy(comment = it))
+        }) {
             charsetDialogField = "Comment"
             charsetDialogCurrentValue = value.comment
         }
-        TagField("Lyric", value.lyric, singleLine = false, minLines = 4) { onValueChange(value.copy(lyric = it)) }
+        TagField(modifiedLabel("Lyric", value.lyric != original.lyric), value.lyric, singleLine = false, minLines = 4) {
+            onValueChange(value.copy(lyric = it))
+        }
     }
 
     if (charsetDialogField != null) {
@@ -4151,6 +4404,27 @@ private fun TagFieldWithCharset(
             )
         }
     }
+}
+
+private fun modifiedLabel(label: String, isModified: Boolean): String {
+    return if (isModified) "$label (modified)" else label
+}
+
+private fun isTagModified(edited: EditableTag, original: EditableTag): Boolean {
+    if (edited.title != original.title) return true
+    if (edited.artist != original.artist) return true
+    if (edited.album != original.album) return true
+    if (edited.albumArtist != original.albumArtist) return true
+    if (edited.year != original.year) return true
+    if (edited.track != original.track) return true
+    if (edited.disc != original.disc) return true
+    if (edited.genre != original.genre) return true
+    if (edited.composer != original.composer) return true
+    if (edited.lyricist != original.lyricist) return true
+    if (edited.comment != original.comment) return true
+    if (edited.lyric != original.lyric) return true
+    if (edited.coverArtAction != CoverArtAction.Keep) return true
+    return false
 }
 
 private data class CharsetEntry(
@@ -4999,8 +5273,8 @@ private fun sortFolders(
     val locale = Locale.getDefault()
     val groupIndex: (FileItem) -> Int = { item ->
         when {
-            songsByPath.containsKey(item.path) -> 0
-            !item.isDirectory -> 1
+            item.isDirectory -> 0
+            songsByPath.containsKey(item.path) -> 1
             else -> 2
         }
     }

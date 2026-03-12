@@ -5,6 +5,9 @@ import android.net.Uri
 import java.io.File
 
 const val KEEP_VALUE = "<keep>"
+val WEB_SEARCH_SOURCES = listOf("NetEase", "MiGu", "QQMusic", "Kugou", "Kuwo", "AcoustID", "SmartTag")
+val WEB_SEARCH_PICTURE_SOURCES = listOf("NetEase", "MiGu", "QQMusic", "Kugou", "Kuwo", "SmartTag")
+val WEB_SEARCH_LYRIC_SOURCES = listOf("NetEase", "MiGu", "QQMusic", "Kugou", "Kuwo")
 
 enum class HomeTab(val title: String) {
     Folder("Folder"),
@@ -241,6 +244,7 @@ data class WebTagCandidate(
     val album: String,
     val lyric: String,
     val accentArgb: Long,
+    val durationMs: Long? = null,
     val imageBytes: ByteArray? = null,
     val imageMimeType: String? = null
 )
@@ -249,11 +253,11 @@ data class SettingsState(
     val showFileTagsImage: Boolean = true,
     val showAlbumArtImage: Boolean = true,
     val showFolderImage: Boolean = true,
-    val tagSourcesOrder: List<String> = listOf("ID3", "MediaStore", "Web", "iTunes"),
-    val tagsSourcesPicture: List<String> = listOf("MediaStore", "Web"),
-    val tagsSourcesPictureOrder: List<String> = listOf("ID3", "MediaStore", "Web", "iTunes"),
-    val tagsSourcesLyric: List<String> = listOf("Web"),
-    val tagsSourcesLyricOrder: List<String> = listOf("ID3", "MediaStore", "Web", "iTunes"),
+    val tagSourcesOrder: List<String> = WEB_SEARCH_SOURCES,
+    val tagsSourcesPicture: List<String> = WEB_SEARCH_PICTURE_SOURCES,
+    val tagsSourcesPictureOrder: List<String> = WEB_SEARCH_SOURCES,
+    val tagsSourcesLyric: List<String> = WEB_SEARCH_LYRIC_SOURCES,
+    val tagsSourcesLyricOrder: List<String> = WEB_SEARCH_SOURCES,
     val downloadLyricTranslations: Boolean = true,
     val downloadLyricTranslationsDontDownloadOriginalLyric: Boolean = false,
     val downloadLyricTranslationsAfterFormat: String = "Append after lyric",
@@ -285,7 +289,7 @@ data class SettingsState(
     val id3v2Mode: String = "AUTO",
     val allowCommentTagWrite163key: Boolean = false,
     val allowEditDffFileTags: Boolean = false,
-    val tagSources: List<String> = listOf("ID3", "MediaStore"),
+    val tagSources: List<String> = WEB_SEARCH_SOURCES,
     val darkTheme: DarkThemePreference = DarkThemePreference.FollowSystem,
     val enabledTabs: Set<HomeTab> = setOf(HomeTab.Folder, HomeTab.Album, HomeTab.Artist, HomeTab.Song)
 )
@@ -308,6 +312,8 @@ data class MusicTagUiState(
     val selectedSongIds: Set<Long> = emptySet(),
     val selectedAlbumIds: Set<Long> = emptySet(),
     val selectedArtistIds: Set<Long> = emptySet(),
+    val pendingCutSongIds: Set<Long> = emptySet(),
+    val pendingCutSourceFolder: String = "",
     val webSearchSongId: Long? = null,
     val webSearchTarget: WebSearchTarget = WebSearchTarget.Tags,
     val webCandidates: List<WebTagCandidate> = emptyList(),

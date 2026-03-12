@@ -17,7 +17,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.lyniko.musicmeow.BuildConfig
+import moe.lyniko.musicmeow.R
 import moe.lyniko.musicmeow.compose.data.DeviceMusicRepository
+import moe.lyniko.musicmeow.compose.data.WebSearchRepository
 import moe.lyniko.musicmeow.compose.data.WritePermissionRequiredException
 import moe.lyniko.musicmeow.compose.model.AlbumItem
 import moe.lyniko.musicmeow.compose.model.ArtistItem
@@ -45,6 +47,7 @@ class MusicTagViewModel(
 ) : AndroidViewModel(application) {
 
     private val repository = DeviceMusicRepository()
+    private val webSearchRepository = WebSearchRepository()
     private val homeBackStack = ArrayDeque<Pair<HomeTab, String>>()
     private var pendingWriteAction: PendingWriteAction? = null
     private val preloadingSongIds = mutableSetOf<Long>()
@@ -460,6 +463,142 @@ class MusicTagViewModel(
         renameSelectedFiles(renameLinkedFiles, collectBatchTargetSongIds())
     }
 
+    fun startCutSelection() {
+        val selectedIds = collectBatchTargetSongIds()
+        if (selectedIds.isEmpty()) {
+            showMessage("No songs selected for cut")
+            return
+        }
+        val currentFolder = uiState.value.currentFolder
+        _uiState.update { state ->
+            state.copy(
+                pendingCutSongIds = selectedIds,
+                pendingCutSourceFolder = currentFolder
+            )
+        }
+        clearSelections()
+    }
+
+    fun cancelCutSelection(showMessage: Boolean = true) {
+        if (uiState.value.pendingCutSongIds.isEmpty()) {
+            return
+        }
+        _uiState.update { state ->
+            state.copy(
+                pendingCutSongIds = emptySet(),
+                pendingCutSourceFolder = ""
+            )
+        }
+        if (showMessage) {
+            showMessage("Cut canceled")
+        }
+    }
+
+    fun pasteCutSelection(targetFolder: String) {
+        val state = uiState.value
+        val pendingIds = state.pendingCutSongIds
+        if (pendingIds.isEmpty()) {
+            showMessage("Nothing to paste")
+            return
+        }
+        if (targetFolder.isBlank()) {
+            showMessage("Target folder is empty")
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { current -> current.copy(isLoading = true) }
+            val targetDir = File(targetFolder)
+            if (!targetDir.exists() || !targetDir.isDirectory) {
+                _uiState.update { current -> current.copy(isLoading = false) }
+                showMessage("Target folder not found")
+                return@launch
+            }
+
+            val selectedSongs = state.songs.filter { song -> pendingIds.contains(song.id) }
+            val touchedPaths = linkedSetOf<String>()
+            var movedCount = 0
+            var skippedCount = 0
+            var failedCount = 0
+
+            selectedSongs.forEach { song ->
+                runCatching {
+                    moveSongFileToFolder(song, targetDir, touchedPaths)
+                }.onSuccess { outcome ->
+                    when (outcome) {
+                        MoveOutcome.Moved -> movedCount += 1
+                        MoveOutcome.Skipped -> skippedCount += 1
+                    }
+                }.onFailure {
+                    failedCount += 1
+                }
+            }
+
+            if (touchedPaths.isNotEmpty()) {
+                repository.scanSongs(getApplication(), touchedPaths.toList())
+                refreshLibrary()
+            } else {
+                _uiState.update { current -> current.copy(isLoading = false) }
+            }
+
+            _uiState.update { current ->
+                current.copy(
+                    pendingCutSongIds = emptySet(),
+                    pendingCutSourceFolder = ""
+                )
+            }
+
+            val skippedSuffix = if (skippedCount == 0) "" else " ($skippedCount skipped)"
+            val failedSuffix = if (failedCount == 0) "" else " ($failedCount failed)"
+            when {
+                movedCount > 0 -> showMessage("Moved $movedCount files$skippedSuffix$failedSuffix")
+                failedCount > 0 -> showMessage("No files moved$failedSuffix")
+                else -> showMessage("No files moved")
+            }
+        }
+    }
+
+    fun deleteSelectedSongs() {
+        val selectedIds = collectBatchTargetSongIds()
+        if (selectedIds.isEmpty()) {
+            showMessage("No songs selected for delete")
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { state -> state.copy(isLoading = true) }
+            val selectedSongs = uiState.value.songs.filter { song -> selectedIds.contains(song.id) }
+            val touchedPaths = linkedSetOf<String>()
+            var successCount = 0
+            var failedCount = 0
+
+            selectedSongs.forEach { song ->
+                runCatching {
+                    deleteSongFileInternal(song, touchedPaths)
+                }.onSuccess {
+                    successCount += 1
+                }.onFailure {
+                    failedCount += 1
+                }
+            }
+
+            if (touchedPaths.isNotEmpty()) {
+                repository.scanSongs(getApplication(), touchedPaths.toList())
+                refreshLibrary()
+            } else {
+                _uiState.update { state -> state.copy(isLoading = false) }
+            }
+
+            clearSelections()
+            val failedSuffix = if (failedCount == 0) "" else " ($failedCount failed)"
+            when {
+                successCount > 0 -> showMessage("Deleted $successCount files$failedSuffix")
+                failedCount > 0 -> showMessage("No files deleted$failedSuffix")
+                else -> showMessage("No files deleted")
+            }
+        }
+    }
+
     private fun applyBatchAutoMatch(config: BatchAutoMatchConfig, selectedIds: Set<Long>) {
         if (selectedIds.isEmpty()) {
             showMessage("No songs selected for auto match")
@@ -475,6 +614,7 @@ class MusicTagViewModel(
             val touchedPaths = linkedSetOf<String>()
             val deniedSongIds = linkedSetOf<Long>()
             var successCount = 0
+            var skippedCount = 0
             var failedCount = 0
 
             selectedSongs.forEach { song ->
@@ -617,6 +757,7 @@ class MusicTagViewModel(
             val touchedPaths = linkedSetOf<String>()
             val deniedSongIds = linkedSetOf<Long>()
             var successCount = 0
+            var skippedCount = 0
             var failedCount = 0
 
             selectedSongs.forEach { song ->
@@ -948,20 +1089,25 @@ class MusicTagViewModel(
             val touchedPaths = linkedSetOf<String>()
             val deniedSongIds = linkedSetOf<Long>()
             var successCount = 0
+            var skippedCount = 0
             var failedCount = 0
 
             selectedSongs.forEach { song ->
                 runCatching {
-                    val newPath = repository.renameSongFile(
+                    repository.renameSongFile(
                         context = getApplication(),
                         song = song,
                         pattern = pattern,
                         renameLinkedFiles = renameLinkedFiles
                     )
-                    touchedPaths += song.path
-                    touchedPaths += newPath
-                }.onSuccess {
-                    successCount += 1
+                }.onSuccess { newPath ->
+                    if (newPath == song.path) {
+                        skippedCount += 1
+                    } else {
+                        touchedPaths += song.path
+                        touchedPaths += newPath
+                        successCount += 1
+                    }
                 }.onFailure { error ->
                     val permissionError = findWritePermissionError(error)
                     if (permissionError != null) {
@@ -988,8 +1134,10 @@ class MusicTagViewModel(
 
             val deniedSuffix = if (deniedSongIds.isEmpty()) "" else " (${deniedSongIds.size} need write access)"
             val failedSuffix = if (failedCount == 0) "" else " ($failedCount failed)"
+            val skippedSuffix = if (skippedCount == 0) "" else " ($skippedCount skipped)"
             when {
-                successCount > 0 -> showMessage("Renamed $successCount files$failedSuffix$deniedSuffix")
+                successCount > 0 -> showMessage("Renamed $successCount files$skippedSuffix$failedSuffix$deniedSuffix")
+                skippedCount > 0 -> showMessage("Renamed 0 files$skippedSuffix$failedSuffix$deniedSuffix")
                 deniedSongIds.isNotEmpty() -> showMessage("Need write access to rename ${deniedSongIds.size} files")
                 else -> showMessage("No files were renamed$failedSuffix")
             }
@@ -1032,6 +1180,8 @@ class MusicTagViewModel(
                 updateSongCollections(replaceSong(updatedSong))
                 repository.scanSongs(getApplication(), listOf(updatedSong.path))
                 appendTagsHistory(listOf(updatedSong.path))
+            }.onSuccess {
+                showMessage(getApplication<Application>().getString(R.string.message_changed))
             }.onFailure { error ->
                 val permissionError = findWritePermissionError(error)
                 if (permissionError != null) {
@@ -1110,9 +1260,13 @@ class MusicTagViewModel(
                     renameLinkedFiles = true
                 )
             }.onSuccess { newPath ->
-                repository.scanSongs(getApplication(), listOf(song.path, newPath))
-                refreshLibrary()
-                showMessage("File renamed")
+                if (newPath == song.path) {
+                    showMessage("Renamed 0 files (1 skipped)")
+                } else {
+                    repository.scanSongs(getApplication(), listOf(song.path, newPath))
+                    refreshLibrary()
+                    showMessage("Renamed 1 file (0 skipped)")
+                }
             }.onFailure { error ->
                 val permissionError = findWritePermissionError(error)
                 if (permissionError != null) {
@@ -1166,6 +1320,91 @@ class MusicTagViewModel(
             }
             _uiState.update { state -> state.copy(isLoading = false) }
         }
+    }
+
+    private enum class MoveOutcome {
+        Moved,
+        Skipped
+    }
+
+    private fun moveSongFileToFolder(
+        song: SongItem,
+        targetDir: File,
+        touchedPaths: MutableSet<String>
+    ): MoveOutcome {
+        val sourceFile = repository.resolveDirectFilePublic(song.path) ?: File(song.path)
+        if (!sourceFile.exists()) {
+            throw java.io.IOException("File not found")
+        }
+        val sourceParent = sourceFile.parentFile?.absolutePath.orEmpty()
+        val targetParent = targetDir.absolutePath
+        if (sourceParent == targetParent) {
+            return MoveOutcome.Skipped
+        }
+        if (!targetDir.exists() || !targetDir.isDirectory) {
+            throw java.io.IOException("Target folder not found")
+        }
+        val targetFile = File(targetDir, sourceFile.name)
+        if (targetFile.exists()) {
+            throw java.io.IOException("Target file already exists: ${targetFile.name}")
+        }
+        if (!sourceFile.renameTo(targetFile)) {
+            throw java.io.IOException("Unable to move ${sourceFile.name}")
+        }
+        moveRelatedAssets(sourceFile, targetFile)
+        touchedPaths += sourceFile.absolutePath
+        touchedPaths += targetFile.absolutePath
+        return MoveOutcome.Moved
+    }
+
+    private fun moveRelatedAssets(sourceFile: File, targetFile: File) {
+        val sourceParent = sourceFile.parentFile ?: return
+        val targetParent = targetFile.parentFile ?: return
+        if (sourceParent.absolutePath == targetParent.absolutePath) {
+            return
+        }
+        val sourceBase = sourceFile.nameWithoutExtension
+        val targetBase = targetFile.nameWithoutExtension
+        val supportedExtensions = setOf("lrc", "jpg", "jpeg", "png", "webp")
+        sourceParent.listFiles().orEmpty().forEach { sibling ->
+            if (!sibling.isFile) {
+                return@forEach
+            }
+            if (!sibling.nameWithoutExtension.equals(sourceBase, ignoreCase = true)) {
+                return@forEach
+            }
+            val extension = sibling.extension.lowercase(java.util.Locale.getDefault())
+            if (!supportedExtensions.contains(extension)) {
+                return@forEach
+            }
+            val target = File(targetParent, "$targetBase.$extension")
+            if (target.exists()) {
+                return@forEach
+            }
+            runCatching { sibling.renameTo(target) }
+        }
+    }
+
+    private fun deleteSongFileInternal(song: SongItem, touchedPaths: MutableSet<String>) {
+        val context: android.content.Context = getApplication()
+        val songFile = File(song.path)
+        val directFile = repository.resolveDirectFilePublic(song.path)
+        val fileToDelete = directFile ?: songFile
+
+        val lrcFile = findAssociatedLrcFile(fileToDelete)
+        lrcFile?.delete()
+
+        if (fileToDelete.exists()) {
+            if (!fileToDelete.delete()) {
+                throw java.io.IOException("Unable to delete file")
+            }
+        }
+
+        val mediaUri = android.content.ContentUris.withAppendedId(
+            android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id
+        )
+        context.contentResolver.delete(mediaUri, null, null)
+        touchedPaths += song.path
     }
 
     private fun findAssociatedLrcFile(audioFile: File): File? {
@@ -1258,34 +1497,33 @@ class MusicTagViewModel(
         }
 
         val settings = uiState.value.settings
-        val sources = when (target) {
-            WebSearchTarget.Tags -> settings.tagSources
-            WebSearchTarget.Lyrics -> settings.tagsSourcesLyric
-            WebSearchTarget.Picture -> settings.tagsSourcesPicture
-        }.ifEmpty { listOf("Web") }
-
-        val maxCandidates = settings.webSearchItemsLimitCount.coerceIn(1, 100)
-        val accents = listOf(0xFF295A72, 0xFFC16B3B, 0xFF4D7E5E, 0xFF7C5D9E)
-        val candidates = sources.mapIndexed { index, source ->
-            val accent = accents[index % accents.size].toLong()
-            WebTagCandidate(
-                source = source,
-                title = song.title,
-                artist = song.artist,
-                album = song.album,
-                lyric = "${song.artist} - ${song.title}\nGenerated lyric candidate from $source",
-                accentArgb = accent,
-                imageBytes = if (target == WebSearchTarget.Picture) createCandidateArtwork(accent.toInt()) else null,
-                imageMimeType = if (target == WebSearchTarget.Picture) "image/png" else null
-            )
-        }.take(maxCandidates)
-
         _uiState.update { state ->
             state.copy(
+                isLoading = true,
                 webSearchSongId = songId,
                 webSearchTarget = target,
-                webCandidates = candidates
+                webCandidates = emptyList()
             )
+        }
+
+        viewModelScope.launch {
+            val candidates = runCatching {
+                webSearchRepository.searchCandidates(song, target, settings)
+            }.getOrElse { error ->
+                showMessage("Web search failed: ${error.message ?: "Unknown error"}")
+                emptyList()
+            }
+
+            _uiState.update { state ->
+                state.copy(
+                    isLoading = false,
+                    webCandidates = candidates
+                )
+            }
+
+            if (candidates.isEmpty()) {
+                showMessage("No web candidates found")
+            }
         }
     }
 
@@ -1302,11 +1540,25 @@ class MusicTagViewModel(
 
         when (target) {
             WebSearchTarget.Tags -> {
-                val nextTag = song.tag.copy(
-                    title = candidate.title,
-                    artist = candidate.artist,
-                    album = candidate.album
-                )
+                val config = uiState.value.batchAutoMatchConfig
+                var nextTag = song.tag
+                var hasChanges = false
+                if (config.downloadTitle) {
+                    nextTag = nextTag.copy(title = normalizeTagText(candidate.title))
+                    hasChanges = true
+                }
+                if (config.downloadArtist) {
+                    nextTag = nextTag.copy(artist = normalizeTagText(candidate.artist))
+                    hasChanges = true
+                }
+                if (config.downloadAlbum) {
+                    nextTag = nextTag.copy(album = normalizeTagText(candidate.album))
+                    hasChanges = true
+                }
+                if (!hasChanges) {
+                    showMessage("Select tag fields before applying")
+                    return
+                }
                 updateSongTag(songId, nextTag)
             }
 
@@ -1342,6 +1594,7 @@ class MusicTagViewModel(
     fun clearWebSearch() {
         _uiState.update { state ->
             state.copy(
+                isLoading = false,
                 webSearchSongId = null,
                 webCandidates = emptyList()
             )
