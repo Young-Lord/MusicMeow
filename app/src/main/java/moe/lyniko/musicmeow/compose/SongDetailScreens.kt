@@ -311,11 +311,21 @@ fun SongDetailScreen(
     if (showNoChangesDialog) {
         AlertDialog(
             onDismissRequest = { showNoChangesDialog = false },
-            title = { Text("No changes to save") },
-            text = { Text("There are no modifications to save.") },
+            title = { Text("No changes detected") },
+            text = { Text("There are no modifications to save. Save anyway?") },
             confirmButton = {
+                TextButton(onClick = {
+                    showNoChangesDialog = false
+                    if (song != null) {
+                        onSave(edited)
+                    }
+                }) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
                 TextButton(onClick = { showNoChangesDialog = false }) {
-                    Text("OK")
+                    Text("Cancel")
                 }
             }
         )

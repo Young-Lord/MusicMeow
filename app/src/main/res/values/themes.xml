@@ -19,6 +19,11 @@
         <item name="windowNoTitle">true</item>
     </style>
 
+    <style name="Theme.MusicMeow.NoDisplay" parent="Theme.MusicMeow.NoActionBar">
+        <item name="android:windowNoDisplay">true</item>
+        <item name="android:windowDisablePreview">true</item>
+    </style>
+
     <style name="Theme.MusicMeow.AppBarOverlay" parent="ThemeOverlay.AppCompat.Dark.ActionBar" />
 
     <style name="Theme.MusicMeow.PopupOverlay" parent="ThemeOverlay.AppCompat.Light" />

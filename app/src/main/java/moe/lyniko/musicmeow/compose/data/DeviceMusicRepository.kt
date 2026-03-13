@@ -1,5 +1,6 @@
 package moe.lyniko.musicmeow.compose.data
 
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -10,7 +11,9 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -125,12 +128,100 @@ class DeviceMusicRepository {
                     durationMs = durationMs,
                     modifiedSec = modifiedSec,
                     mimeType = mimeType,
-                    tag = EditableTag(title = title, artist = artist, album = album)
+                    tag = EditableTag(title = title, artist = artist, album = album),
+                    tagLoaded = true
                 )
             }
         }
 
         items
+    }
+
+    fun resolveSongIdFromUri(context: Context, uri: Uri): Long? {
+        if (uri.scheme == ContentResolver.SCHEME_CONTENT) {
+            val directId = runCatching { ContentUris.parseId(uri) }.getOrNull()
+            if (directId != null && directId >= 0L) {
+                return directId
+            }
+
+            if (DocumentsContract.isDocumentUri(context, uri)) {
+                val documentId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+                val parsedId = documentId
+                    ?.split(':', limit = 2)
+                    ?.getOrNull(1)
+                    ?.toLongOrNull()
+                    ?: documentId?.toLongOrNull()
+                if (parsedId != null && parsedId >= 0L) {
+                    return parsedId
+                }
+            }
+
+            val queryId = runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.Audio.Media._ID),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                    if (idCol >= 0 && cursor.moveToFirst()) {
+                        cursor.getLong(idCol)
+                    } else {
+                        null
+                    }
+                }
+            }.getOrNull()
+            if (queryId != null) {
+                return queryId
+            }
+        }
+
+        return null
+    }
+
+    fun resolveSongPathFromUri(context: Context, uri: Uri): String? {
+        if (uri.scheme == ContentResolver.SCHEME_FILE) {
+            return uri.path
+        }
+
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) {
+            return null
+        }
+
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(
+                    MediaStore.Audio.Media.DATA,
+                    MediaStore.Audio.Media.RELATIVE_PATH,
+                    MediaStore.Audio.Media.DISPLAY_NAME
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val pathCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                val relativePathCol = cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+                val displayNameCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                if (!cursor.moveToFirst()) {
+                    return@use null
+                }
+
+                val dataPath = if (pathCol >= 0) cursor.getString(pathCol) else null
+                if (!dataPath.isNullOrBlank()) {
+                    return@use dataPath
+                }
+
+                val relativePath = if (relativePathCol >= 0) cursor.getString(relativePathCol) else null
+                val displayName = if (displayNameCol >= 0) cursor.getString(displayNameCol) else null
+                if (!relativePath.isNullOrBlank() && !displayName.isNullOrBlank()) {
+                    return@use "/storage/emulated/0/$relativePath$displayName"
+                }
+
+                null
+            }
+        }.getOrNull()
     }
 
     fun enrichSongTag(song: SongItem): SongItem {
@@ -234,7 +325,8 @@ class DeviceMusicRepository {
                         title = title,
                         artist = artist,
                         album = album
-                    )
+                    ),
+                    tagLoaded = true
                 )
 
                 val enriched = resolveDirectFile(resolvedPath)
@@ -247,7 +339,8 @@ class DeviceMusicRepository {
                         title = enriched.title,
                         artist = enriched.artist,
                         album = enriched.album,
-                        tag = enriched
+                        tag = enriched,
+                        tagLoaded = true
                     )
                 }
             }
@@ -382,6 +475,53 @@ class DeviceMusicRepository {
         } finally {
             tempFile.delete()
         }
+    }
+
+    suspend fun readLocalSongTag(path: String, seedTitle: String, seedArtist: String, seedAlbum: String): EditableTag =
+        withContext(Dispatchers.IO) {
+            val file = resolveDirectFile(path) ?: throw IOException("Unable to access file")
+            val seedSong = SongItem(
+                id = -1L,
+                title = seedTitle,
+                artist = seedArtist,
+                album = seedAlbum,
+                path = path,
+                albumId = 0L,
+                artistId = 0L,
+                durationMs = 0L,
+                modifiedSec = (file.lastModified() / 1000L).coerceAtLeast(0L),
+                mimeType = null,
+                tag = EditableTag(title = seedTitle, artist = seedArtist, album = seedAlbum),
+                isLocal = true
+            )
+            runCatching {
+                readEditableTagFromFile(seedSong, file)
+            }.onFailure { error ->
+                Log.e("DeviceMusicRepository", "Failed to read local tag: ${file.absolutePath}", error)
+            }.getOrThrow()
+        }
+
+    suspend fun readLocalDurationMs(path: String): Long? = withContext(Dispatchers.IO) {
+        val file = resolveDirectFile(path) ?: return@withContext null
+        val durationFromHeader = runCatching {
+            val audioFile = org.jaudiotagger.audio.AudioFileIO.read(file)
+            val seconds = audioFile.audioHeader?.trackLength ?: 0
+            if (seconds > 0) seconds * 1000L else null
+        }.onFailure { error ->
+            Log.w("DeviceMusicRepository", "Header duration failed: ${file.absolutePath}", error)
+        }.getOrNull()
+
+        if (durationFromHeader == null || durationFromHeader <= 0L) {
+            Log.w("DeviceMusicRepository", "Duration still unknown: ${file.absolutePath}")
+        }
+        return@withContext durationFromHeader
+    }
+
+    fun writeLocalSongTag(song: SongItem, editedTag: EditableTag, settings: SettingsState): EditableTag {
+        val file = resolveDirectFile(song.path) ?: throw IOException("Unable to access file")
+        val preparedTag = prepareTagForWrite(song, editedTag, settings)
+        writeTagToFile(file, preparedTag, settings)
+        return readEditableTagFromFile(song.copy(tag = preparedTag), file)
     }
 
     suspend fun writeSongTag(
@@ -1109,6 +1249,10 @@ class DeviceMusicRepository {
 
     fun resolveDirectFilePublic(path: String): File? {
         return resolveDirectFile(path)
+    }
+
+    fun isSupportedAudioPath(path: String): Boolean {
+        return isSupportedAudioFile(File(path))
     }
 
     private fun copyToTempFile(context: Context, mediaUri: Uri, sourcePath: String): File {

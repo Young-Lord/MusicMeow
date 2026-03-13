@@ -78,17 +78,25 @@ fun CoverThumb(
         animationSpec = tween(durationMillis = 140),
         label = "cover-thumb-placeholder-alpha"
     )
+    val showFallbackIcon = !hasImageData && displayBitmap == null
+    val backgroundColor = if (displayBitmap != null || !hasImageData) {
+        MaterialTheme.colorScheme.surfaceVariant
+    } else {
+        androidx.compose.ui.graphics.Color.Transparent
+    }
 
     Box(
-        modifier = modifier.background(MaterialTheme.colorScheme.surfaceVariant),
+        modifier = modifier.background(backgroundColor),
         contentAlignment = Alignment.Center
     ) {
-        androidx.compose.material3.Icon(
-            imageVector = fallbackIcon,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.graphicsLayer(alpha = placeholderAlpha * if (hasImageData) 0.42f else 1f)
-        )
+        if (showFallbackIcon) {
+            androidx.compose.material3.Icon(
+                imageVector = fallbackIcon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.graphicsLayer(alpha = placeholderAlpha)
+            )
+        }
 
         if (displayBitmap != null) {
             Image(
@@ -100,6 +108,61 @@ fun CoverThumb(
                 contentScale = ContentScale.Crop
             )
         }
+    }
+}
+
+suspend fun preloadCoverBitmap(
+    bytes: ByteArray?,
+    cacheKeyHint: String? = null,
+    maxDimension: Int = 128
+) {
+    if (bytes == null || bytes.isEmpty()) {
+        return
+    }
+    val key = buildCoverCacheKey(bytes = bytes, cacheKeyHint = cacheKeyHint, maxDimension = maxDimension) ?: return
+    if (CoverBitmapCache.get(key) != null) {
+        return
+    }
+    val decoded = withContext(Dispatchers.Default) {
+        runCatching {
+            decodeCoverBitmap(
+                bytes = bytes,
+                maxDimension = maxDimension,
+                preferLowMemory = maxDimension <= 192
+            )
+        }.getOrNull()
+    }
+    if (decoded != null) {
+        CoverBitmapCache.put(key, decoded)
+    }
+}
+
+
+suspend fun preloadFileCoverBitmap(songPath: String, maxDim: Int = 128) {
+    val safeMaxDimension = maxDim.coerceAtLeast(64)
+    if (songPath.isBlank()) {
+        return
+    }
+    val cacheKey = "filecover:$safeMaxDimension:$songPath"
+    if (CoverBitmapCache.get(cacheKey) != null) {
+        return
+    }
+    val decoded = withContext(Dispatchers.IO) {
+        runCatching {
+            val bytes = fileCoverRepository.readCoverArtOnly(songPath)
+            if (bytes != null && bytes.isNotEmpty()) {
+                decodeCoverBitmap(
+                    bytes = bytes,
+                    maxDimension = safeMaxDimension,
+                    preferLowMemory = safeMaxDimension <= 192
+                )
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+    if (decoded != null) {
+        CoverBitmapCache.put(cacheKey, decoded)
     }
 }
 

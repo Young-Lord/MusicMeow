@@ -7,6 +7,9 @@ import android.icu.text.Transliterator
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.net.Uri
+import android.util.Base64
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +32,7 @@ import moe.lyniko.musicmeow.compose.model.BatchSaveTarget
 import moe.lyniko.musicmeow.compose.model.CoverArtAction
 import moe.lyniko.musicmeow.compose.model.DarkThemePreference
 import moe.lyniko.musicmeow.compose.model.EditableTag
+import moe.lyniko.musicmeow.compose.model.FileItem
 import moe.lyniko.musicmeow.compose.model.HomeTab
 import moe.lyniko.musicmeow.compose.model.LyricCorrectMode
 import moe.lyniko.musicmeow.compose.model.LyricFileAction
@@ -51,6 +55,9 @@ class MusicTagViewModel(
     private val homeBackStack = ArrayDeque<Pair<HomeTab, String>>()
     private var pendingWriteAction: PendingWriteAction? = null
     private val preloadingSongIds = mutableSetOf<Long>()
+    private val localSongsById = mutableMapOf<Long, SongItem>()
+    private val localTagCache = LinkedHashMap<String, LocalTagCacheEntry>()
+    private var folderCoverPreloadJob: kotlinx.coroutines.Job? = null
 
     private sealed interface PendingWriteAction {
         data class UpdateSong(val songId: Long, val editedTag: EditableTag) : PendingWriteAction
@@ -112,6 +119,8 @@ class MusicTagViewModel(
         private const val KEY_TAG_SOURCES_ORDER = "tag_sources_order"
         private const val KEY_DARK_THEME = "dark_theme"
         private const val KEY_ENABLED_TABS = "enabled_tabs"
+        private const val KEY_LOCAL_TAG_CACHE = "local_tag_cache"
+        private const val LOCAL_TAG_CACHE_LIMIT = 300
 
         private const val KEY_BATCH_AUTOMATCH_DOWNLOAD_COVER = "batch_automatch_download_cover"
         private const val KEY_BATCH_AUTOMATCH_COVER_TARGET = "batch_automatch_cover_target"
@@ -148,6 +157,7 @@ class MusicTagViewModel(
             val folder = if (storedFolder.isBlank()) repository.defaultFolderPath() else storedFolder
             val activeTab = loadActiveTab().takeIf { tab -> settings.enabledTabs.contains(tab) }
                 ?: HomeTab.Folder
+            loadLocalTagCache()
             state.copy(
                 settings = settings,
                 batchAutoMatchConfig = loadBatchAutoMatchConfig(),
@@ -166,6 +176,30 @@ class MusicTagViewModel(
         if (granted && !previous) {
             refreshLibrary()
         }
+    }
+
+    suspend fun resolveSharedSongId(sharedUri: Uri): Long? {
+        val songs = uiState.value.songs
+        if (songs.isEmpty()) {
+            return ensureLocalSongAvailable(repository.resolveSongPathFromUri(getApplication(), sharedUri).orEmpty())
+        }
+
+        val directId = repository.resolveSongIdFromUri(getApplication(), sharedUri)
+        val matchedById = directId?.takeIf { id -> songs.any { song -> song.id == id } }
+        if (matchedById != null) {
+            return matchedById
+        }
+
+        val path = repository.resolveSongPathFromUri(getApplication(), sharedUri)
+        if (!path.isNullOrBlank()) {
+            val matched = songs.firstOrNull { song -> song.path == path }?.id
+            if (matched != null) {
+                return matched
+            }
+            return ensureLocalSongAvailable(path)
+        }
+
+        return null
     }
 
     fun refreshLibrary() {
@@ -195,6 +229,7 @@ class MusicTagViewModel(
                 val artists = deriveArtists(songs)
                 val folderPath = uiState.value.currentFolder.ifBlank { repository.defaultFolderPath() }
                 val folderItems = repository.loadFolder(folderPath)
+                val folderSongs = buildFolderSongs(folderItems)
                 _uiState.update { state ->
                     state.copy(
                         isLoading = false,
@@ -203,6 +238,8 @@ class MusicTagViewModel(
                         albums = albums,
                         artists = artists,
                         folderItems = folderItems,
+                        folderSongs = folderSongs,
+                        isFolderCoverPreloading = false,
                         currentFolder = folderPath
                     )
                 }
@@ -222,10 +259,13 @@ class MusicTagViewModel(
         viewModelScope.launch {
             runCatching {
                 val folderItems = repository.loadFolder(path)
+                val folderSongs = buildFolderSongs(folderItems)
                 _uiState.update { state ->
                     state.copy(
                         currentFolder = path,
-                        folderItems = folderItems
+                        folderItems = folderItems,
+                        folderSongs = folderSongs,
+                        isFolderCoverPreloading = false
                     )
                 }
                 prefs.edit().putString(KEY_CURRENT_FOLDER, path).apply()
@@ -241,12 +281,15 @@ class MusicTagViewModel(
             _uiState.update { state -> state.copy(isLoading = true, isRefreshing = true) }
             runCatching {
                 val folderItems = repository.loadFolder(path)
+                val folderSongs = buildFolderSongs(folderItems)
                 _uiState.update { state ->
                     state.copy(
                         isLoading = false,
                         isRefreshing = false,
                         currentFolder = path,
-                        folderItems = folderItems
+                        folderItems = folderItems,
+                        folderSongs = folderSongs,
+                        isFolderCoverPreloading = false
                     )
                 }
             }.onFailure {
@@ -514,7 +557,7 @@ class MusicTagViewModel(
                 return@launch
             }
 
-            val selectedSongs = state.songs.filter { song -> pendingIds.contains(song.id) }
+            val selectedSongs = resolveSongsByIds(pendingIds)
             val touchedPaths = linkedSetOf<String>()
             var movedCount = 0
             var skippedCount = 0
@@ -535,7 +578,11 @@ class MusicTagViewModel(
 
             if (touchedPaths.isNotEmpty()) {
                 repository.scanSongs(getApplication(), touchedPaths.toList())
-                refreshLibrary()
+                if (selectedSongs.any { song -> !song.isLocal }) {
+                    refreshLibrary()
+                } else {
+                    refreshCurrentFolder()
+                }
             } else {
                 _uiState.update { current -> current.copy(isLoading = false) }
             }
@@ -568,7 +615,7 @@ class MusicTagViewModel(
     }
 
     fun deleteSongById(songId: Long) {
-        val song = uiState.value.songs.firstOrNull { it.id == songId }
+        val song = songById(songId)
         if (song == null) {
             showMessage("Song not found")
             return
@@ -584,7 +631,7 @@ class MusicTagViewModel(
 
         viewModelScope.launch {
             _uiState.update { state -> state.copy(isLoading = true) }
-            val selectedSongs = uiState.value.songs.filter { song -> songIds.contains(song.id) }
+            val selectedSongs = resolveSongsByIds(songIds)
             val touchedPaths = linkedSetOf<String>()
             var successCount = 0
             var failedCount = 0
@@ -603,7 +650,11 @@ class MusicTagViewModel(
 
             if (touchedPaths.isNotEmpty()) {
                 repository.scanSongs(getApplication(), touchedPaths.toList())
-                refreshLibrary()
+                if (selectedSongs.any { song -> !song.isLocal }) {
+                    refreshLibrary()
+                } else {
+                    refreshCurrentFolder()
+                }
             } else {
                 _uiState.update { state -> state.copy(isLoading = false) }
             }
@@ -628,7 +679,7 @@ class MusicTagViewModel(
         viewModelScope.launch {
             _uiState.update { state -> state.copy(isLoading = true) }
             val settings = uiState.value.settings
-            val selectedSongs = uiState.value.songs.filter { song -> selectedIds.contains(song.id) }
+            val selectedSongs = resolveSongsByIds(selectedIds)
 
             val updatesById = mutableMapOf<Long, SongItem>()
             val touchedPaths = linkedSetOf<String>()
@@ -713,12 +764,17 @@ class MusicTagViewModel(
                     }
 
                     if (hasTagWrite) {
-                        val savedTag = repository.writeSongTag(getApplication(), song, nextTag, settings)
+                        val savedTag = if (song.isLocal) {
+                            repository.writeLocalSongTag(song, nextTag, settings)
+                        } else {
+                            repository.writeSongTag(getApplication(), song, nextTag, settings)
+                        }
                         updatesById[song.id] = song.copy(
                             title = savedTag.title,
                             artist = savedTag.artist,
                             album = savedTag.album,
-                            tag = savedTag
+                            tag = savedTag,
+                            tagLoaded = true
                         )
                         touchedPaths += song.path
                     }
@@ -726,7 +782,7 @@ class MusicTagViewModel(
                     successCount += 1
                 }.onFailure { error ->
                     val permissionError = findWritePermissionError(error)
-                    if (permissionError != null) {
+                    if (permissionError != null && !song.isLocal) {
                         deniedSongIds += permissionError.songIds.ifEmpty { setOf(song.id) }
                     } else {
                         failedCount += 1
@@ -735,8 +791,17 @@ class MusicTagViewModel(
             }
 
             if (updatesById.isNotEmpty()) {
-                val updatedSongs = uiState.value.songs.map { song -> updatesById[song.id] ?: song }
-                updateSongCollections(updatedSongs)
+                val localUpdates = updatesById.values.filter { song -> song.isLocal }
+                val mediaUpdates = updatesById.filterValues { song -> !song.isLocal }
+                if (mediaUpdates.isNotEmpty()) {
+                    val updatedSongs = uiState.value.songs.map { song -> mediaUpdates[song.id] ?: song }
+                    updateSongCollections(updatedSongs)
+                }
+                if (localUpdates.isNotEmpty()) {
+                    localUpdates.forEach { song ->
+                        updateLocalSong(song)
+                    }
+                }
                 appendTagsHistory(touchedPaths.toList())
             }
 
@@ -771,7 +836,7 @@ class MusicTagViewModel(
         viewModelScope.launch {
             _uiState.update { state -> state.copy(isLoading = true) }
             val settings = uiState.value.settings
-            val selectedSongs = uiState.value.songs.filter { song -> selectedIds.contains(song.id) }
+            val selectedSongs = resolveSongsByIds(selectedIds)
 
             val updatesById = mutableMapOf<Long, SongItem>()
             val touchedPaths = linkedSetOf<String>()
@@ -861,6 +926,9 @@ class MusicTagViewModel(
                             } else {
                                 "$convertedBase.${originalFile.extension}"
                             }
+                            if (song.isLocal && repository.resolveDirectFilePublic(song.path) == null) {
+                                throw java.io.IOException("No direct file access")
+                            }
                             val newPath = repository.renameSongFileByName(
                                 context = getApplication(),
                                 song = song,
@@ -873,12 +941,17 @@ class MusicTagViewModel(
                     }
 
                     if (hasTagWrite) {
-                        val savedTag = repository.writeSongTag(getApplication(), song, nextTag, settings)
+                        val savedTag = if (song.isLocal) {
+                            repository.writeLocalSongTag(song, nextTag, settings)
+                        } else {
+                            repository.writeSongTag(getApplication(), song, nextTag, settings)
+                        }
                         updatesById[song.id] = song.copy(
                             title = savedTag.title,
                             artist = savedTag.artist,
                             album = savedTag.album,
-                            tag = savedTag
+                            tag = savedTag,
+                            tagLoaded = true
                         )
                         touchedPaths += song.path
                     }
@@ -886,7 +959,7 @@ class MusicTagViewModel(
                     successCount += 1
                 }.onFailure { error ->
                     val permissionError = findWritePermissionError(error)
-                    if (permissionError != null) {
+                    if (permissionError != null && !song.isLocal) {
                         deniedSongIds += permissionError.songIds.ifEmpty { setOf(song.id) }
                     } else {
                         failedCount += 1
@@ -895,14 +968,27 @@ class MusicTagViewModel(
             }
 
             if (updatesById.isNotEmpty()) {
-                val updatedSongs = uiState.value.songs.map { song -> updatesById[song.id] ?: song }
-                updateSongCollections(updatedSongs)
+                val localUpdates = updatesById.values.filter { song -> song.isLocal }
+                val mediaUpdates = updatesById.filterValues { song -> !song.isLocal }
+                if (mediaUpdates.isNotEmpty()) {
+                    val updatedSongs = uiState.value.songs.map { song -> mediaUpdates[song.id] ?: song }
+                    updateSongCollections(updatedSongs)
+                }
+                if (localUpdates.isNotEmpty()) {
+                    localUpdates.forEach { song ->
+                        updateLocalSong(song)
+                    }
+                }
                 appendTagsHistory(touchedPaths.toList())
             }
 
             if (touchedPaths.isNotEmpty()) {
                 repository.scanSongs(getApplication(), touchedPaths.toList())
-                refreshLibrary()
+                if (selectedSongs.any { song -> !song.isLocal }) {
+                    refreshLibrary()
+                } else {
+                    refreshCurrentFolder()
+                }
             } else {
                 _uiState.update { state -> state.copy(isLoading = false) }
             }
@@ -1104,7 +1190,7 @@ class MusicTagViewModel(
 
         viewModelScope.launch {
             _uiState.update { state -> state.copy(isLoading = true) }
-            val selectedSongs = uiState.value.songs.filter { song -> selectedIds.contains(song.id) }
+            val selectedSongs = resolveSongsByIds(selectedIds)
 
             val touchedPaths = linkedSetOf<String>()
             val deniedSongIds = linkedSetOf<Long>()
@@ -1114,6 +1200,9 @@ class MusicTagViewModel(
 
             selectedSongs.forEach { song ->
                 runCatching {
+                    if (song.isLocal && repository.resolveDirectFilePublic(song.path) == null) {
+                        throw java.io.IOException("No direct file access")
+                    }
                     repository.renameSongFile(
                         context = getApplication(),
                         song = song,
@@ -1130,7 +1219,7 @@ class MusicTagViewModel(
                     }
                 }.onFailure { error ->
                     val permissionError = findWritePermissionError(error)
-                    if (permissionError != null) {
+                    if (permissionError != null && !song.isLocal) {
                         deniedSongIds += permissionError.songIds.ifEmpty { setOf(song.id) }
                     } else {
                         failedCount += 1
@@ -1140,7 +1229,11 @@ class MusicTagViewModel(
 
             if (touchedPaths.isNotEmpty()) {
                 repository.scanSongs(getApplication(), touchedPaths.toList())
-                refreshLibrary()
+                if (selectedSongs.any { song -> !song.isLocal }) {
+                    refreshLibrary()
+                } else {
+                    refreshCurrentFolder()
+                }
             } else {
                 _uiState.update { state -> state.copy(isLoading = false) }
             }
@@ -1180,7 +1273,7 @@ class MusicTagViewModel(
     }
 
     fun updateSongTag(songId: Long, editedTag: EditableTag) {
-        val currentSong = uiState.value.songs.firstOrNull { song -> song.id == songId }
+        val currentSong = songById(songId)
         if (currentSong == null) {
             showMessage("Song not found for update")
             return
@@ -1190,21 +1283,30 @@ class MusicTagViewModel(
             _uiState.update { state -> state.copy(isLoading = true) }
             val currentSettings = uiState.value.settings
             runCatching {
-                val savedTag = repository.writeSongTag(getApplication(), currentSong, editedTag, currentSettings)
+                val savedTag = if (currentSong.isLocal) {
+                    repository.writeLocalSongTag(currentSong, editedTag, currentSettings)
+                } else {
+                    repository.writeSongTag(getApplication(), currentSong, editedTag, currentSettings)
+                }
                 val updatedSong = currentSong.copy(
                     title = savedTag.title,
                     artist = savedTag.artist,
                     album = savedTag.album,
-                    tag = savedTag
+                    tag = savedTag,
+                    tagLoaded = true
                 )
-                updateSongCollections(replaceSong(updatedSong))
+                if (updatedSong.isLocal) {
+                    updateLocalSong(updatedSong)
+                } else {
+                    updateSongCollections(replaceSong(updatedSong))
+                }
                 repository.scanSongs(getApplication(), listOf(updatedSong.path))
                 appendTagsHistory(listOf(updatedSong.path))
             }.onSuccess {
                 showMessage(getApplication<Application>().getString(R.string.message_changed))
             }.onFailure { error ->
                 val permissionError = findWritePermissionError(error)
-                if (permissionError != null) {
+                if (permissionError != null && !currentSong.isLocal) {
                     requestWritePermission(
                         action = PendingWriteAction.UpdateSong(songId, editedTag),
                         deniedSongIds = permissionError.songIds.ifEmpty { setOf(songId) }
@@ -1219,7 +1321,7 @@ class MusicTagViewModel(
     }
 
     fun saveSongCoverAsFile(songId: Long, preferredCoverBytes: ByteArray?, preferredMimeType: String) {
-        val song = uiState.value.songs.firstOrNull { item -> item.id == songId }
+        val song = songById(songId)
         if (song == null) {
             showMessage("Song not found")
             return
@@ -1245,7 +1347,7 @@ class MusicTagViewModel(
                 showMessage("Cover saved: $savedPath")
             }.onFailure { error ->
                 val permissionError = findWritePermissionError(error)
-                if (permissionError != null) {
+                if (permissionError != null && !song.isLocal) {
                     showMessage("Write access required to save cover")
                 } else {
                     showMessage("Failed to save cover: ${error.message ?: "Unknown error"}")
@@ -1265,7 +1367,7 @@ class MusicTagViewModel(
     }
 
     fun renameSingleSongFile(songId: Long, newFileName: String) {
-        val song = uiState.value.songs.firstOrNull { it.id == songId }
+        val song = songById(songId)
         if (song == null) {
             showMessage("Song not found")
             return
@@ -1273,6 +1375,11 @@ class MusicTagViewModel(
         viewModelScope.launch {
             _uiState.update { state -> state.copy(isLoading = true) }
             runCatching {
+                if (song.isLocal) {
+                    if (repository.resolveDirectFilePublic(song.path) == null) {
+                        throw java.io.IOException("No direct file access")
+                    }
+                }
                 repository.renameSongFileByName(
                     context = getApplication(),
                     song = song,
@@ -1284,12 +1391,16 @@ class MusicTagViewModel(
                     showMessage("Renamed 0 files (1 skipped)")
                 } else {
                     repository.scanSongs(getApplication(), listOf(song.path, newPath))
-                    refreshLibrary()
+                    if (song.isLocal) {
+                        refreshCurrentFolder()
+                    } else {
+                        refreshLibrary()
+                    }
                     showMessage("Renamed 1 file (0 skipped)")
                 }
             }.onFailure { error ->
                 val permissionError = findWritePermissionError(error)
-                if (permissionError != null) {
+                if (permissionError != null && !song.isLocal) {
                     showMessage("Write access required")
                 } else {
                     showMessage("Rename failed: ${error.message ?: "Unknown error"}")
@@ -1382,10 +1493,12 @@ class MusicTagViewModel(
             }
         }
 
-        val mediaUri = android.content.ContentUris.withAppendedId(
-            android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id
-        )
-        context.contentResolver.delete(mediaUri, null, null)
+        if (!song.isLocal) {
+            val mediaUri = android.content.ContentUris.withAppendedId(
+                android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id
+            )
+            context.contentResolver.delete(mediaUri, null, null)
+        }
         touchedPaths += song.path
         return relatedDeletedCount
     }
@@ -1473,7 +1586,7 @@ class MusicTagViewModel(
     }
 
     fun startWebSearchForSong(songId: Long, target: WebSearchTarget) {
-        val song = uiState.value.songs.firstOrNull { item -> item.id == songId }
+        val song = songById(songId)
         if (song == null) {
             showMessage("Song not available for web search")
             return
@@ -1584,8 +1697,55 @@ class MusicTagViewModel(
         }
     }
 
+    suspend fun ensureLocalSongAvailable(path: String): Long? {
+        if (path.isBlank() || !repository.isSupportedAudioPath(path)) {
+            Log.d("LocalTag", "Ensure local skipped (unsupported path): $path")
+            return null
+        }
+        val file = File(path)
+        if (!file.exists() || !file.isFile) {
+            Log.d("LocalTag", "Ensure local skipped (missing file): $path")
+            return null
+        }
+        val seedSong = buildLocalSongFromPath(path, file.lastModified()) ?: return null
+        Log.d("LocalTag", "Ensure local start: ${seedSong.path}")
+        val enriched = runCatching {
+            repository.readLocalSongTag(path, seedSong.title, seedSong.artist, seedSong.album)
+        }.getOrNull()
+        val durationMs = runCatching { repository.readLocalDurationMs(path) }.getOrNull() ?: seedSong.durationMs
+        val resolvedSong = if (enriched == null) {
+            seedSong.copy(durationMs = durationMs)
+        } else {
+            seedSong.copy(
+                title = enriched.title,
+                artist = enriched.artist,
+                album = enriched.album,
+                tag = enriched,
+                tagLoaded = true,
+                durationMs = durationMs
+            )
+        }
+        Log.d(
+            "LocalTag",
+            "Ensure local done: ${resolvedSong.path} loaded=${resolvedSong.tagLoaded} duration=${resolvedSong.durationMs}"
+        )
+        localSongsById[resolvedSong.id] = resolvedSong
+        _uiState.update { state ->
+            if (state.folderSongs.any { song -> song.id == resolvedSong.id }) {
+                state.copy(
+                    folderSongs = state.folderSongs.map { song ->
+                        if (song.id == resolvedSong.id) resolvedSong else song
+                    }
+                )
+            } else {
+                state
+            }
+        }
+        return resolvedSong.id
+    }
+
     fun songById(songId: Long): SongItem? {
-        return uiState.value.songs.firstOrNull { song -> song.id == songId }
+        return localSongsById[songId] ?: uiState.value.songs.firstOrNull { song -> song.id == songId }
     }
 
     fun canNavigateBackInHome(): Boolean {
@@ -1611,6 +1771,27 @@ class MusicTagViewModel(
         }
     }
 
+    fun isSongTagReady(songId: Long): Boolean {
+        val song = songById(songId) ?: return false
+        return !shouldLoadSongTagFromFile(song)
+    }
+
+    suspend fun prepareSongDetailSeed(songId: Long): SongItem? {
+        ensureSongTagReady(songId)
+        val song = songById(songId) ?: return null
+        val coverBytes = song.tag.coverArtBytes
+        if (coverBytes != null && coverBytes.isNotEmpty()) {
+            preloadCoverBitmap(bytes = coverBytes, maxDimension = 1024)
+        } else if (song.isLocal) {
+            preloadFileCoverBitmap(song.path, maxDim = 640)
+        }
+        return song
+    }
+
+    fun seedSongForDetail(song: SongItem) {
+        localSongsById[song.id] = song
+    }
+
     suspend fun ensureSongTagReady(songId: Long) {
         readAndCacheSongTag(songId, showError = true)
     }
@@ -1620,11 +1801,23 @@ class MusicTagViewModel(
             return
         }
 
-        val songsById = uiState.value.songs.associateBy { song -> song.id }
+        val allSongs = uiState.value.songs + uiState.value.folderSongs + localSongsById.values
+        val songsById = allSongs.associateBy { song -> song.id }
+        var localFound = 0
+        var localAlreadyLoaded = 0
+        var localInProgress = 0
+        var localQueued = 0
         val songsToPreload = buildList {
             songIds.distinct().forEach { id ->
                 val song = songsById[id] ?: return@forEach
+                if (song.isLocal) {
+                    localFound += 1
+                }
                 if (!shouldLoadSongTagFromFile(song)) {
+                    if (song.isLocal) {
+                        Log.d("LocalTag", "Skip preload (already loaded): ${song.path.ifBlank { "<blank>" }}")
+                        localAlreadyLoaded += 1
+                    }
                     return@forEach
                 }
                 val acquired = synchronized(preloadingSongIds) {
@@ -1636,10 +1829,22 @@ class MusicTagViewModel(
                     }
                 }
                 if (acquired) {
+                    if (song.isLocal) {
+                        Log.d("LocalTag", "Queue preload: ${song.path.ifBlank { "<blank>" }}")
+                        localQueued += 1
+                    }
                     add(song)
+                } else if (song.isLocal) {
+                    Log.d("LocalTag", "Skip preload (in progress): ${song.path.ifBlank { "<blank>" }}")
+                    localInProgress += 1
                 }
             }
         }
+
+        Log.d(
+            "LocalTag",
+            "Preload summary ids=${songIds.size} localFound=$localFound queued=$localQueued loaded=$localAlreadyLoaded inProgress=$localInProgress"
+        )
 
         if (songsToPreload.isEmpty()) {
             return
@@ -1650,21 +1855,61 @@ class MusicTagViewModel(
             var requiresCollectionRebuild = false
             songsToPreload.forEach { song ->
                 runCatching {
-                    repository.readSongTag(getApplication(), song)
+                    if (song.isLocal) {
+                        repository.readLocalSongTag(song.path, song.title, song.artist, song.album)
+                    } else {
+                        repository.readSongTag(getApplication(), song)
+                    }
                 }.onSuccess { tag ->
+                    if (song.isLocal) {
+                        Log.d("LocalTag", "Preload success: ${song.path}")
+                    }
                     if (
                         song.title != tag.title ||
                         song.artist != tag.artist ||
                         song.album != tag.album
                     ) {
-                        requiresCollectionRebuild = true
+                        if (!song.isLocal) {
+                            requiresCollectionRebuild = true
+                        }
+                    }
+                    val durationMs = if (song.isLocal && song.durationMs <= 0L) {
+                        runCatching { repository.readLocalDurationMs(song.path) }.getOrNull() ?: song.durationMs
+                    } else {
+                        song.durationMs
                     }
                     updates[song.id] = song.copy(
                         title = tag.title,
                         artist = tag.artist,
                         album = tag.album,
-                        tag = tag
+                        tag = tag,
+                        tagLoaded = true,
+                        durationMs = durationMs
                     )
+                    if (song.isLocal) {
+                        if (tag.coverArtBytes != null && tag.coverArtBytes.isNotEmpty()) {
+                            preloadCoverBitmap(
+                                bytes = tag.coverArtBytes,
+                                cacheKeyHint = song.path,
+                                maxDimension = 128
+                            )
+                        } else {
+                            preloadFileCoverBitmap(song.path, maxDim = 128)
+                        }
+                    }
+                }.onFailure {
+                    if (song.isLocal) {
+                        Log.w("LocalTag", "Preload failed: ${song.path}", it)
+                        val durationMs = if (song.durationMs <= 0L) {
+                            runCatching { repository.readLocalDurationMs(song.path) }.getOrNull() ?: song.durationMs
+                        } else {
+                            song.durationMs
+                        }
+                        updateLocalSong(
+                            song.copy(tagLoaded = true, durationMs = durationMs),
+                            persistCache = false
+                        )
+                    }
                 }
                 synchronized(preloadingSongIds) {
                     preloadingSongIds.remove(song.id)
@@ -1672,15 +1917,72 @@ class MusicTagViewModel(
             }
 
             if (updates.isNotEmpty()) {
-                val latestSongs = uiState.value.songs.map { song ->
-                    updates[song.id] ?: song
+                val localUpdates = updates.values.filter { song -> song.isLocal }
+                val mediaUpdates = updates.filterValues { song -> !song.isLocal }
+                if (mediaUpdates.isNotEmpty()) {
+                    val latestSongs = uiState.value.songs.map { song ->
+                        mediaUpdates[song.id] ?: song
+                    }
+                    if (requiresCollectionRebuild) {
+                        updateSongCollections(latestSongs)
+                    } else {
+                        _uiState.update { state -> state.copy(songs = latestSongs) }
+                    }
                 }
-                if (requiresCollectionRebuild) {
-                    updateSongCollections(latestSongs)
-                } else {
-                    _uiState.update { state -> state.copy(songs = latestSongs) }
+                if (localUpdates.isNotEmpty()) {
+                    localUpdates.forEach { song ->
+                        updateLocalSong(song)
+                    }
                 }
             }
+        }
+    }
+
+    fun preloadSongCovers(songIds: Collection<Long>) {
+        if (songIds.isEmpty()) {
+            return
+        }
+        viewModelScope.launch {
+            val allSongs = uiState.value.songs + uiState.value.folderSongs + localSongsById.values
+            val songsById = allSongs.associateBy { song -> song.id }
+            songIds.distinct().forEach { id ->
+                val song = songsById[id] ?: return@forEach
+                if (!song.isLocal) {
+                    return@forEach
+                }
+                if (song.tag.coverArtBytes != null && song.tag.coverArtBytes.isNotEmpty()) {
+                    preloadCoverBitmap(
+                        bytes = song.tag.coverArtBytes,
+                        cacheKeyHint = song.path,
+                        maxDimension = 128
+                    )
+                } else {
+                    preloadFileCoverBitmap(song.path, maxDim = 128)
+                }
+            }
+        }
+    }
+
+    fun preloadFolderCovers(folderSongs: List<SongItem>) {
+        if (folderSongs.isEmpty()) {
+            return
+        }
+        folderCoverPreloadJob?.cancel()
+        folderCoverPreloadJob = viewModelScope.launch {
+            _uiState.update { state -> state.copy(isFolderCoverPreloading = true) }
+            val songs = folderSongs.filter { song -> song.isLocal }
+            songs.forEach { song ->
+                if (song.tag.coverArtBytes != null && song.tag.coverArtBytes.isNotEmpty()) {
+                    preloadCoverBitmap(
+                        bytes = song.tag.coverArtBytes,
+                        cacheKeyHint = song.path,
+                        maxDimension = 128
+                    )
+                } else {
+                    preloadFileCoverBitmap(song.path, maxDim = 128)
+                }
+            }
+            _uiState.update { state -> state.copy(isFolderCoverPreloading = false) }
         }
     }
 
@@ -1748,27 +2050,73 @@ class MusicTagViewModel(
     private suspend fun readAndCacheSongTag(songId: Long, showError: Boolean) {
         val song = songById(songId) ?: return
         if (!shouldLoadSongTagFromFile(song)) {
+            if (song.isLocal) {
+                Log.d("LocalTag", "Skip read (already loaded): ${song.path}")
+            }
             return
         }
 
         runCatching {
-            repository.readSongTag(getApplication(), song)
+            if (song.isLocal) {
+                Log.d("LocalTag", "Read start: ${song.path}")
+                repository.readLocalSongTag(song.path, song.title, song.artist, song.album)
+            } else {
+                repository.readSongTag(getApplication(), song)
+            }
         }.onSuccess { tag ->
+            if (song.isLocal) {
+                Log.d("LocalTag", "Read success: ${song.path}")
+            }
+            val durationMs = if (song.isLocal && song.durationMs <= 0L) {
+                runCatching { repository.readLocalDurationMs(song.path) }.getOrNull() ?: song.durationMs
+            } else {
+                song.durationMs
+            }
             val updatedSong = song.copy(
                 title = tag.title,
                 artist = tag.artist,
                 album = tag.album,
-                tag = tag
+                tag = tag,
+                tagLoaded = true,
+                durationMs = durationMs
             )
-            updateSongCollections(replaceSong(updatedSong))
+            if (song.isLocal) {
+                if (tag.coverArtBytes != null && tag.coverArtBytes.isNotEmpty()) {
+                    preloadCoverBitmap(
+                        bytes = tag.coverArtBytes,
+                        cacheKeyHint = song.path,
+                        maxDimension = 128
+                    )
+                } else {
+                    preloadFileCoverBitmap(song.path, maxDim = 128)
+                }
+                updateLocalSong(updatedSong)
+            } else {
+                updateSongCollections(replaceSong(updatedSong))
+            }
         }.onFailure {
             if (showError) {
                 showMessage("Unable to read tags from file")
+            }
+            if (song.isLocal) {
+                Log.w("LocalTag", "Read failed: ${song.path}", it)
+                val durationMs = if (song.durationMs <= 0L) {
+                    runCatching { repository.readLocalDurationMs(song.path) }.getOrNull() ?: song.durationMs
+                } else {
+                    song.durationMs
+                }
+                updateLocalSong(
+                    song.copy(tagLoaded = true, durationMs = durationMs),
+                    persistCache = false
+                )
             }
         }
     }
 
     private fun shouldLoadSongTagFromFile(song: SongItem): Boolean {
+        if (song.isLocal) {
+            return !song.tagLoaded
+        }
         val tag = song.tag
         return tag.coverArtBytes == null &&
             tag.albumArtist.isBlank() &&
@@ -1780,6 +2128,297 @@ class MusicTagViewModel(
             tag.lyricist.isBlank() &&
             tag.comment.isBlank() &&
             tag.lyric.isBlank()
+    }
+
+    private data class LocalTagCacheEntry(
+        val path: String,
+        val modifiedSec: Long,
+        val durationMs: Long,
+        val loaded: Boolean,
+        val title: String,
+        val artist: String,
+        val album: String,
+        val albumArtist: String,
+        val year: String,
+        val track: String,
+        val disc: String,
+        val genre: String,
+        val composer: String,
+        val lyricist: String,
+        val comment: String,
+        val lyric: String
+    )
+
+    private fun loadLocalTagCache() {
+        localTagCache.clear()
+        val encoded = prefs.getString(KEY_LOCAL_TAG_CACHE, null).orEmpty()
+        if (encoded.isBlank()) {
+            return
+        }
+        val entries = encoded.split("\u001F")
+        entries.forEach { entry ->
+            val parts = entry.split("\u001E")
+            if (parts.size < 14) {
+                return@forEach
+            }
+            val path = decodeField(parts[0])
+            val modifiedSec = parts[1].toLongOrNull() ?: return@forEach
+            val durationMs = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+            val loaded = parts.getOrNull(3)?.toBooleanStrictOrNull() ?: false
+            val shift = if (parts.size >= 16) 2 else 1
+            val cacheEntry = LocalTagCacheEntry(
+                path = path,
+                modifiedSec = modifiedSec,
+                durationMs = durationMs,
+                loaded = loaded,
+                title = decodeField(parts[2 + shift]),
+                artist = decodeField(parts[3 + shift]),
+                album = decodeField(parts[4 + shift]),
+                albumArtist = decodeField(parts[5 + shift]),
+                year = decodeField(parts[6 + shift]),
+                track = decodeField(parts[7 + shift]),
+                disc = decodeField(parts[8 + shift]),
+                genre = decodeField(parts[9 + shift]),
+                composer = decodeField(parts[10 + shift]),
+                lyricist = decodeField(parts[11 + shift]),
+                comment = decodeField(parts[12 + shift]),
+                lyric = decodeField(parts[13 + shift])
+            )
+            if (path.isNotBlank()) {
+                localTagCache[path] = cacheEntry
+            }
+        }
+    }
+
+    private fun persistLocalTagCache() {
+        if (localTagCache.isEmpty()) {
+            prefs.edit().remove(KEY_LOCAL_TAG_CACHE).apply()
+            return
+        }
+        val encoded = localTagCache.values.joinToString("\u001F") { entry ->
+            listOf(
+                encodeField(entry.path),
+                entry.modifiedSec.toString(),
+                entry.durationMs.toString(),
+                entry.loaded.toString(),
+                encodeField(entry.title),
+                encodeField(entry.artist),
+                encodeField(entry.album),
+                encodeField(entry.albumArtist),
+                encodeField(entry.year),
+                encodeField(entry.track),
+                encodeField(entry.disc),
+                encodeField(entry.genre),
+                encodeField(entry.composer),
+                encodeField(entry.lyricist),
+                encodeField(entry.comment),
+                encodeField(entry.lyric)
+            ).joinToString("\u001E")
+        }
+        prefs.edit().putString(KEY_LOCAL_TAG_CACHE, encoded).apply()
+    }
+
+    private fun encodeField(value: String): String {
+        return Base64.encodeToString(value.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+    }
+
+    private fun decodeField(value: String): String {
+        return runCatching {
+            String(Base64.decode(value, Base64.DEFAULT), Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+
+    private fun updateLocalTagCache(song: SongItem) {
+        val path = song.path
+        if (path.isBlank()) {
+            return
+        }
+        val entry = LocalTagCacheEntry(
+            path = path,
+            modifiedSec = song.modifiedSec,
+            durationMs = song.durationMs,
+            loaded = true,
+            title = song.title,
+            artist = song.artist,
+            album = song.album,
+            albumArtist = song.tag.albumArtist,
+            year = song.tag.year,
+            track = song.tag.track,
+            disc = song.tag.disc,
+            genre = song.tag.genre,
+            composer = song.tag.composer,
+            lyricist = song.tag.lyricist,
+            comment = song.tag.comment,
+            lyric = song.tag.lyric
+        )
+        localTagCache.remove(path)
+        localTagCache[path] = entry
+        while (localTagCache.size > LOCAL_TAG_CACHE_LIMIT) {
+            val oldestKey = localTagCache.keys.firstOrNull() ?: break
+            localTagCache.remove(oldestKey)
+        }
+        persistLocalTagCache()
+    }
+
+    fun clearLocalTagCache() {
+        localTagCache.clear()
+        prefs.edit().remove(KEY_LOCAL_TAG_CACHE).apply()
+        if (localSongsById.isEmpty() && uiState.value.folderSongs.isEmpty()) {
+            showMessage("Local tag cache cleared")
+            return
+        }
+        val refreshedSongs = (localSongsById.values + uiState.value.folderSongs)
+            .asSequence()
+            .filter { song -> song.isLocal }
+            .associateBy { song -> song.id }
+            .values
+            .map { song ->
+                val file = File(song.path)
+                val fileName = file.nameWithoutExtension.ifBlank { file.name }
+                song.copy(
+                    title = fileName.ifBlank { song.title },
+                    artist = "Unknown artist",
+                    album = "Unknown album",
+                    tag = EditableTag(title = fileName, artist = "Unknown artist", album = "Unknown album"),
+                    durationMs = 0L,
+                    tagLoaded = false
+                )
+            }
+            .toList()
+        refreshedSongs.forEach { song ->
+            localSongsById[song.id] = song
+        }
+        _uiState.update { state ->
+            state.copy(
+                folderSongs = state.folderSongs.map { song ->
+                    if (!song.isLocal) song else localSongsById[song.id] ?: song
+                }
+            )
+        }
+        showMessage("Local tag cache cleared")
+    }
+
+    private fun localSongIdForPath(path: String): Long {
+        val hash = path.hashCode().toLong()
+        return if (hash >= 0L) -hash - 1L else hash
+    }
+
+    private fun buildLocalSongFromPath(path: String, modifiedMs: Long): SongItem? {
+        val file = File(path)
+        val name = file.name
+        if (name.isBlank()) {
+            if (path.isBlank()) {
+                Log.d("LocalTag", "Skip build local (blank path)")
+            } else {
+                Log.d("LocalTag", "Skip build local (blank name): $path")
+            }
+            return null
+        }
+        val modifiedSec = (modifiedMs / 1000L).coerceAtLeast(0L)
+        val cached = localTagCache[path]
+        val cacheValid = cached != null && cached.modifiedSec == modifiedSec
+        val title = file.nameWithoutExtension.ifBlank { name }
+        val id = localSongIdForPath(path)
+        val existing = localSongsById[id]
+        val baseSong = existing ?: SongItem(
+            id = id,
+            title = if (cacheValid) cached?.title.orEmpty().ifBlank { title } else title,
+            artist = if (cacheValid) cached?.artist.orEmpty().ifBlank { "Unknown artist" } else "Unknown artist",
+            album = if (cacheValid) cached?.album.orEmpty().ifBlank { "Unknown album" } else "Unknown album",
+            path = path,
+            albumId = 0L,
+            artistId = 0L,
+            durationMs = if (cacheValid) cached?.durationMs ?: 0L else 0L,
+            modifiedSec = modifiedSec,
+            mimeType = null,
+            tag = if (cacheValid) {
+                EditableTag(
+                    title = cached.title,
+                    artist = cached.artist,
+                    album = cached.album,
+                    albumArtist = cached.albumArtist,
+                    year = cached.year,
+                    track = cached.track,
+                    disc = cached.disc,
+                    genre = cached.genre,
+                    composer = cached.composer,
+                    lyricist = cached.lyricist,
+                    comment = cached.comment,
+                    lyric = cached.lyric
+                )
+            } else {
+                EditableTag(title = title, artist = "Unknown artist", album = "Unknown album")
+            },
+            isLocal = true
+        )
+        if (cacheValid && cached != null) {
+            Log.d(
+                "LocalTag",
+                "Build local from cache: ${baseSong.path} loaded=${cached.loaded}"
+            )
+        }
+        val loadedFromCache = cacheValid && cached?.loaded == true
+        val updated = baseSong.copy(
+            path = path,
+            modifiedSec = modifiedSec,
+            title = baseSong.title.ifBlank { title },
+            artist = baseSong.artist.ifBlank { "Unknown artist" },
+            album = baseSong.album.ifBlank { "Unknown album" },
+            isLocal = true,
+            tagLoaded = loadedFromCache
+        )
+        if (!loadedFromCache) {
+            Log.d(
+                "LocalTag",
+                "Build local needs load: ${updated.path} cacheValid=$cacheValid"
+            )
+        }
+        localSongsById[id] = updated
+        return updated
+    }
+
+    private fun buildFolderSongs(folderItems: List<FileItem>): List<SongItem> {
+        val blankPaths = folderItems.count { item -> !item.isDirectory && item.path.isBlank() }
+        val result = folderItems
+            .asSequence()
+            .filterNot { item -> item.isDirectory }
+            .filter { item -> item.path.isNotBlank() }
+            .mapNotNull { item -> buildLocalSongFromPath(item.path, item.modifiedMs) }
+            .toList()
+        Log.d(
+            "LocalTag",
+            "Build folder songs: items=${folderItems.size} localSongs=${result.size} blankPaths=$blankPaths"
+        )
+        return result
+    }
+
+    private fun updateLocalSong(updatedSong: SongItem, persistCache: Boolean = true) {
+        val adjustedSong = if (updatedSong.isLocal) {
+            val modifiedSec = (File(updatedSong.path).lastModified() / 1000L).coerceAtLeast(0L)
+            updatedSong.copy(modifiedSec = modifiedSec)
+        } else {
+            updatedSong
+        }
+        localSongsById[adjustedSong.id] = adjustedSong
+        _uiState.update { state ->
+            state.copy(
+                folderSongs = state.folderSongs.map { song ->
+                    if (song.id == adjustedSong.id) adjustedSong else song
+                }
+            )
+        }
+        if (persistCache && adjustedSong.isLocal && adjustedSong.tagLoaded) {
+            updateLocalTagCache(adjustedSong)
+        }
+    }
+
+    private fun resolveSongsByIds(ids: Set<Long>): List<SongItem> {
+        if (ids.isEmpty()) {
+            return emptyList()
+        }
+        val allSongs = uiState.value.songs + uiState.value.folderSongs + localSongsById.values
+        val songsById = allSongs.associateBy { song -> song.id }
+        return ids.mapNotNull { id -> songsById[id] }
     }
 
     private fun updateSongCollections(songs: List<SongItem>) {
@@ -1815,7 +2454,7 @@ class MusicTagViewModel(
         onPermissionRequired: ((Set<Long>) -> Unit)? = null
     ) {
         viewModelScope.launch {
-            val allSongs = uiState.value.songs
+            val allSongs = resolveSongsByIds(selectedIds)
             val currentSettings = uiState.value.settings
             val selectedSongs = allSongs.filter { song -> selectedIds.contains(song.id) }
             _uiState.update { state -> state.copy(isLoading = true) }
@@ -1831,18 +2470,23 @@ class MusicTagViewModel(
                     return@forEach
                 }
                 runCatching {
-                    repository.writeSongTag(getApplication(), song, editedTag, currentSettings)
+                    if (song.isLocal) {
+                        repository.writeLocalSongTag(song, editedTag, currentSettings)
+                    } else {
+                        repository.writeSongTag(getApplication(), song, editedTag, currentSettings)
+                    }
                 }.onSuccess { savedTag ->
                     updatesById[song.id] = song.copy(
                         title = savedTag.title,
                         artist = savedTag.artist,
                         album = savedTag.album,
-                        tag = savedTag
+                        tag = savedTag,
+                        tagLoaded = true
                     )
                     updatedPaths += song.path
                 }.onFailure { error ->
                     val permissionError = findWritePermissionError(error)
-                    if (permissionError != null) {
+                    if (permissionError != null && !song.isLocal) {
                         deniedSongIds += permissionError.songIds.ifEmpty { setOf(song.id) }
                     } else {
                         failedCount += 1
@@ -1851,8 +2495,17 @@ class MusicTagViewModel(
             }
 
             if (updatesById.isNotEmpty()) {
-                val updatedSongs = allSongs.map { song -> updatesById[song.id] ?: song }
-                updateSongCollections(updatedSongs)
+                val localUpdates = updatesById.values.filter { song -> song.isLocal }
+                val mediaUpdates = updatesById.filterValues { song -> !song.isLocal }
+                if (mediaUpdates.isNotEmpty()) {
+                    val updatedSongs = uiState.value.songs.map { song -> mediaUpdates[song.id] ?: song }
+                    updateSongCollections(updatedSongs)
+                }
+                if (localUpdates.isNotEmpty()) {
+                    localUpdates.forEach { song ->
+                        updateLocalSong(song)
+                    }
+                }
                 repository.scanSongs(getApplication(), updatedPaths)
                 appendTagsHistory(updatedPaths)
             }

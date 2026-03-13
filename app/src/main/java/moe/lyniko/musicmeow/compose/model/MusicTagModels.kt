@@ -197,7 +197,9 @@ data class SongItem(
     val durationMs: Long,
     val modifiedSec: Long,
     val mimeType: String?,
-    val tag: EditableTag = EditableTag()
+    val tag: EditableTag = EditableTag(),
+    val isLocal: Boolean = false,
+    val tagLoaded: Boolean = false
 ) {
     fun albumArtUri(): Uri? {
         if (albumId <= 0L) {
@@ -303,7 +305,9 @@ data class MusicTagUiState(
     val albums: List<AlbumItem> = emptyList(),
     val artists: List<ArtistItem> = emptyList(),
     val folderItems: List<FileItem> = emptyList(),
+    val folderSongs: List<SongItem> = emptyList(),
     val currentFolder: String = "",
+    val isFolderCoverPreloading: Boolean = false,
     val bookmarks: Set<String> = emptySet(),
     val activeTab: HomeTab = HomeTab.Folder,
     val searchQuery: String = "",

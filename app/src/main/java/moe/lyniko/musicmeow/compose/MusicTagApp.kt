@@ -32,6 +32,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
+import android.util.Log
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -54,6 +55,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -62,17 +64,17 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import moe.lyniko.musicmeow.BuildConfig
+import moe.lyniko.musicmeow.R
+import moe.lyniko.musicmeow.SongDetailActivity
 import moe.lyniko.musicmeow.compose.model.HomeTab
 import moe.lyniko.musicmeow.compose.theme.MusicTagTheme
+import java.io.File
 
 private enum class AppScreen {
     Home,
     ScopedSongs,
     Settings,
-    BatchEdit,
-    SongDetailLoading,
-    SongDetail,
-    WebSearch
+    BatchEdit
 }
 
 private enum class ScopedSongsType {
@@ -101,11 +103,9 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val appScope = rememberCoroutineScope()
 
     var screen by rememberSaveable { mutableStateOf(AppScreen.Home) }
-    var webReturnScreen by rememberSaveable { mutableStateOf(AppScreen.Home) }
-    var detailReturnScreen by rememberSaveable { mutableStateOf(AppScreen.Home) }
-    var detailSongId by rememberSaveable { mutableLongStateOf(-1L) }
     var scopedSongsType by rememberSaveable { mutableStateOf(ScopedSongsType.Album.name) }
     var scopedSongsId by rememberSaveable { mutableLongStateOf(-1L) }
     var scopedSongsTitle by rememberSaveable { mutableStateOf("") }
@@ -115,9 +115,8 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
     var showAutoMatchDialog by rememberSaveable { mutableStateOf(false) }
     var showCorrectDialog by rememberSaveable { mutableStateOf(false) }
     var showBatchDeleteDialog by rememberSaveable { mutableStateOf(false) }
-    var showWebTagConfigDialog by rememberSaveable { mutableStateOf(false) }
     var overflowExpanded by rememberSaveable { mutableStateOf(false) }
-    var detailLoadToken by rememberSaveable { mutableLongStateOf(0L) }
+    var detailOpenToken by rememberSaveable { mutableLongStateOf(0L) }
 
     val homeSongListState = rememberLazyListState()
     val homeAlbumListState = rememberLazyListState()
@@ -128,7 +127,6 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
     val scopedSongsListState = rememberSaveable(scopedSongsType, scopedSongsId, saver = LazyListState.Saver) {
         LazyListState()
     }
-    val appScope = rememberCoroutineScope()
 
     val canHandleBack = remember(
         screen,
@@ -147,7 +145,7 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
         uiState.folderItems
     ) {
         showSortDialog ||
-            showFilenameToolDialog ||
+        showFilenameToolDialog ||
             showAutoMatchDialog ||
             showCorrectDialog ||
             showBatchDeleteDialog ||
@@ -168,22 +166,6 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
             showCorrectDialog -> showCorrectDialog = false
             showBatchDeleteDialog -> showBatchDeleteDialog = false
             overflowExpanded -> overflowExpanded = false
-
-            screen == AppScreen.WebSearch -> {
-                viewModel.clearWebSearch()
-                screen = webReturnScreen
-            }
-
-            screen == AppScreen.SongDetail -> {
-                snackbarHostState.currentSnackbarData?.dismiss()
-                viewModel.consumeSnackbar()
-                screen = detailReturnScreen
-            }
-
-            screen == AppScreen.SongDetailLoading -> {
-                detailLoadToken += 1L
-                screen = detailReturnScreen
-            }
 
             screen == AppScreen.ScopedSongs -> {
                 if (uiState.selectionMode) {
@@ -309,6 +291,16 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
         viewModel.onWritePermissionResult(result.resultCode == Activity.RESULT_OK)
     }
 
+    val detailLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val updated = result.data?.getBooleanExtra(SongDetailActivity.EXTRA_TAG_UPDATED, false) ?: false
+        if (result.resultCode == Activity.RESULT_OK && updated) {
+            viewModel.userRefreshLibrary()
+            viewModel.showMessage(context.getString(R.string.message_changed))
+        }
+    }
+
     LaunchedEffect(requiredPermissions, canUseAllFilesAccess) {
         viewModel.onPermissionChanged(hasLibraryPermission())
     }
@@ -386,11 +378,11 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
 
     val visibleFolderSongIdsByRow = remember(
         uiState.folderItems,
-        uiState.songs,
+        uiState.folderSongs,
         uiState.searchQuery,
         uiState.sortOption
     ) {
-        val songsByPath = uiState.songs.associateBy { song -> song.path }
+        val songsByPath = uiState.folderSongs.associateBy { song -> song.path }
         val sortedItems = sortFolders(
             filterFolders(uiState.folderItems, uiState.searchQuery),
             songsByPath,
@@ -406,6 +398,49 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
     }
     val visibleFolderSongIds = remember(visibleFolderSongIdsByRow) {
         visibleFolderSongIdsByRow.filterNotNull().toSet()
+    }
+
+    val pendingFolderSongIds = remember(uiState.folderSongs) {
+        uiState.folderSongs
+            .asSequence()
+            .filter { song -> song.isLocal && !song.tagLoaded }
+            .map { song -> song.id }
+            .distinct()
+            .toList()
+    }
+
+    LaunchedEffect(uiState.activeTab, uiState.currentFolder, pendingFolderSongIds) {
+        if (screen != AppScreen.Home || uiState.activeTab != HomeTab.Folder) {
+            return@LaunchedEffect
+        }
+        if (pendingFolderSongIds.isEmpty()) {
+            return@LaunchedEffect
+        }
+        delay(200)
+        if (screen != AppScreen.Home || uiState.activeTab != HomeTab.Folder) {
+            return@LaunchedEffect
+        }
+        viewModel.preloadSongTags(pendingFolderSongIds)
+        if (uiState.settings.showFileTagsImage) {
+            viewModel.preloadSongCovers(pendingFolderSongIds)
+        }
+    }
+
+    LaunchedEffect(uiState.activeTab, uiState.currentFolder, uiState.folderSongs) {
+        if (screen != AppScreen.Home || uiState.activeTab != HomeTab.Folder) {
+            return@LaunchedEffect
+        }
+        if (!uiState.settings.showFileTagsImage) {
+            return@LaunchedEffect
+        }
+        if (uiState.folderSongs.isEmpty()) {
+            return@LaunchedEffect
+        }
+        delay(220)
+        if (screen != AppScreen.Home || uiState.activeTab != HomeTab.Folder) {
+            return@LaunchedEffect
+        }
+        viewModel.preloadFolderCovers(uiState.folderSongs)
     }
 
     LaunchedEffect(screen, uiState.activeTab, homeSongListState.firstVisibleItemIndex, visibleHomeSongs) {
@@ -430,7 +465,13 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
         viewModel.preloadSongTags(preloadSongIds)
     }
 
-    LaunchedEffect(screen, uiState.activeTab, homeFolderListState.firstVisibleItemIndex, visibleFolderSongIdsByRow) {
+    LaunchedEffect(
+        screen,
+        uiState.activeTab,
+        homeFolderListState.firstVisibleItemIndex,
+        homeFolderListState.isScrollInProgress,
+        visibleFolderSongIdsByRow
+    ) {
         if (screen != AppScreen.Home || uiState.activeTab != HomeTab.Folder) {
             return@LaunchedEffect
         }
@@ -450,6 +491,10 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
             .subList(start, end)
             .mapNotNull { songId -> songId }
             .distinct()
+        Log.d(
+            "LocalTag",
+            "Folder preload window start=$start end=$end total=${visibleFolderSongIdsByRow.size} ids=${preloadSongIds.size}"
+        )
         if (preloadSongIds.isNotEmpty()) {
             viewModel.preloadSongTags(preloadSongIds)
         }
@@ -460,18 +505,26 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
         viewModel.consumeSnackbar()
     }
 
-    fun openSongDetail(songId: Long, returnScreen: AppScreen) {
+    fun openSongDetail(songId: Long, songPath: String? = null) {
         clearPendingSnackbar()
-        detailLoadToken += 1L
-        val requestToken = detailLoadToken
-        detailSongId = songId
-        detailReturnScreen = returnScreen
-        screen = AppScreen.SongDetailLoading
+        detailOpenToken += 1L
+        val requestToken = detailOpenToken
         appScope.launch {
-            viewModel.ensureSongTagReady(songId)
-            if (detailLoadToken == requestToken && screen == AppScreen.SongDetailLoading) {
-                screen = AppScreen.SongDetail
+            val song = viewModel.prepareSongDetailSeed(songId)
+            if (detailOpenToken != requestToken) {
+                return@launch
             }
+            if (song != null) {
+                DetailSeedCache.store(token = requestToken, song = song)
+            }
+            val intent = Intent(context, SongDetailActivity::class.java).apply {
+                putExtra(SongDetailActivity.EXTRA_SONG_ID, songId)
+                putExtra(SongDetailActivity.EXTRA_SEED_TOKEN, requestToken)
+                if (!songPath.isNullOrBlank()) {
+                    putExtra(SongDetailActivity.EXTRA_SONG_PATH, songPath)
+                }
+            }
+            detailLauncher.launch(intent)
         }
     }
 
@@ -719,14 +772,22 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                             if (uiState.selectionMode) {
                                 viewModel.toggleSongSelection(song.id)
                             } else {
-                                openSongDetail(song.id, AppScreen.Home)
+                                openSongDetail(song.id, song.path.takeIf { song.isLocal })
                             }
                         },
                         onSongLongClick = { song -> viewModel.toggleSongSelection(song.id) },
                         onPlaySong = { song ->
-                            val uri = android.content.ContentUris.withAppendedId(
-                                android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id
-                            )
+                            val uri = if (song.isLocal) {
+                                FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    File(song.path)
+                                )
+                            } else {
+                                android.content.ContentUris.withAppendedId(
+                                    android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id
+                                )
+                            }
                             val intent = Intent(Intent.ACTION_VIEW).apply {
                                 setDataAndType(uri, "audio/*")
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -738,9 +799,17 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                         onRenameSong = { songId, newName -> viewModel.renameSingleSongFile(songId, newName) },
                         onDeleteSong = { songId -> viewModel.deleteSongById(songId) },
                         onShareSong = { song ->
-                            val uri = android.content.ContentUris.withAppendedId(
-                                android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id
-                            )
+                            val uri = if (song.isLocal) {
+                                FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    File(song.path)
+                                )
+                            } else {
+                                android.content.ContentUris.withAppendedId(
+                                    android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id
+                                )
+                            }
                             val intent = Intent(Intent.ACTION_SEND).apply {
                                 type = "*/*"
                                 putExtra(Intent.EXTRA_STREAM, uri)
@@ -776,9 +845,9 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                             if (item.isDirectory) {
                                 viewModel.openFolder(item.path)
                             } else {
-                                val match = uiState.songs.firstOrNull { song -> song.path == item.path }
+                                val match = uiState.folderSongs.firstOrNull { song -> song.path == item.path }
                                 if (match != null) {
-                                    openSongDetail(match.id, AppScreen.Home)
+                                    openSongDetail(match.id, match.path)
                                 }
                             }
                         },
@@ -789,7 +858,7 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                         },
                         onOpenFolderPath = viewModel::openFolder,
                         onPathCopied = { viewModel.showMessage("Path copied") },
-                        onRefreshCurrentFolder = viewModel::userRefreshLibrary,
+                        onRefreshCurrentFolder = viewModel::refreshCurrentFolder,
                         onRefreshLibrary = viewModel::userRefreshLibrary
                     )
                 }
@@ -854,7 +923,7 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                         if (uiState.selectionMode) {
                             viewModel.toggleSongSelection(song.id)
                         } else {
-                            openSongDetail(song.id, AppScreen.ScopedSongs)
+                            openSongDetail(song.id)
                         }
                     },
                     onSongLongClick = { song -> viewModel.toggleSongSelection(song.id) },
@@ -912,7 +981,8 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                         viewModel.userRefreshLibrary()
                         viewModel.showMessage("Refreshing MediaStore")
                     },
-                    onClearTagHistory = viewModel::clearAllTagsHistory
+                    onClearTagHistory = viewModel::clearAllTagsHistory,
+                    onClearLocalTagCache = viewModel::clearLocalTagCache
                 )
             }
 
@@ -922,24 +992,34 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                     uiState.selectedAlbumIds,
                     uiState.selectedArtistIds,
                     uiState.songs,
-                    uiState.artists
+                    uiState.artists,
+                    uiState.activeTab,
+                    uiState.folderSongs
                 ) {
-                    val resolved = linkedSetOf<Long>()
-                    resolved += uiState.selectedSongIds
-                    uiState.songs.forEach { song ->
-                        if (uiState.selectedAlbumIds.contains(song.albumId)) {
-                            resolved += song.id
+                    if (uiState.activeTab == HomeTab.Folder) {
+                        uiState.selectedSongIds
+                    } else {
+                        val resolved = linkedSetOf<Long>()
+                        resolved += uiState.selectedSongIds
+                        uiState.songs.forEach { song ->
+                            if (uiState.selectedAlbumIds.contains(song.albumId)) {
+                                resolved += song.id
+                            }
                         }
+                        uiState.artists
+                            .asSequence()
+                            .filter { artist -> uiState.selectedArtistIds.contains(artist.id) }
+                            .forEach { artist ->
+                                resolved += artist.songIds
+                            }
+                        resolved
                     }
-                    uiState.artists
-                        .asSequence()
-                        .filter { artist -> uiState.selectedArtistIds.contains(artist.id) }
-                        .forEach { artist ->
-                            resolved += artist.songIds
-                        }
-                    resolved
                 }
-                val selectedSongs = uiState.songs.filter { song -> selectedSongIdsForBatch.contains(song.id) }
+                val selectedSongs = if (uiState.activeTab == HomeTab.Folder) {
+                    uiState.folderSongs.filter { song -> selectedSongIdsForBatch.contains(song.id) }
+                } else {
+                    uiState.songs.filter { song -> selectedSongIdsForBatch.contains(song.id) }
+                }
                 BatchEditScreen(
                     selectedCount = selectedSongs.size,
                     selectedSongs = selectedSongs,
@@ -951,57 +1031,6 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                 )
             }
 
-            AppScreen.SongDetailLoading -> {
-                SongDetailLoadingScreen()
-            }
-
-            AppScreen.SongDetail -> {
-                val song = viewModel.songById(detailSongId)
-                SongDetailScreen(
-                    song = song,
-                    onBack = {
-                        clearPendingSnackbar()
-                        screen = detailReturnScreen
-                    },
-                    onSearchTarget = { target ->
-                        if (song != null) {
-                            viewModel.startWebSearchForSong(song.id, target)
-                            webReturnScreen = AppScreen.SongDetail
-                            screen = AppScreen.WebSearch
-                        }
-                    },
-                    onSave = { editedTag ->
-                        if (song != null) {
-                            viewModel.updateSongTag(song.id, editedTag)
-                            screen = detailReturnScreen
-                        }
-                    },
-                    onSaveCover = { targetSong, coverBytes, coverMimeType ->
-                        viewModel.saveSongCoverAsFile(
-                            songId = targetSong.id,
-                            preferredCoverBytes = coverBytes,
-                            preferredMimeType = coverMimeType
-                        )
-                    }
-                )
-            }
-
-            AppScreen.WebSearch -> {
-                WebSearchScreen(
-                    target = uiState.webSearchTarget,
-                    candidates = uiState.webCandidates,
-                    isLoading = uiState.isLoading && uiState.webSearchSongId != null,
-                    onBack = {
-                        viewModel.clearWebSearch()
-                        screen = webReturnScreen
-                    },
-                    onApply = { candidate ->
-                        viewModel.applyWebCandidate(candidate)
-                        screen = webReturnScreen
-                    },
-                    onEditTagConfig = { showWebTagConfigDialog = true }
-                )
-            }
         }
 
         if (showSortDialog) {
@@ -1021,24 +1050,34 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                 uiState.selectedAlbumIds,
                 uiState.selectedArtistIds,
                 uiState.songs,
-                uiState.artists
+                uiState.artists,
+                uiState.activeTab,
+                uiState.folderSongs
             ) {
-                val resolved = linkedSetOf<Long>()
-                resolved += uiState.selectedSongIds
-                uiState.songs.forEach { song ->
-                    if (uiState.selectedAlbumIds.contains(song.albumId)) {
-                        resolved += song.id
+                if (uiState.activeTab == HomeTab.Folder) {
+                    uiState.selectedSongIds
+                } else {
+                    val resolved = linkedSetOf<Long>()
+                    resolved += uiState.selectedSongIds
+                    uiState.songs.forEach { song ->
+                        if (uiState.selectedAlbumIds.contains(song.albumId)) {
+                            resolved += song.id
+                        }
                     }
+                    uiState.artists
+                        .asSequence()
+                        .filter { artist -> uiState.selectedArtistIds.contains(artist.id) }
+                        .forEach { artist ->
+                            resolved += artist.songIds
+                        }
+                    resolved
                 }
-                uiState.artists
-                    .asSequence()
-                    .filter { artist -> uiState.selectedArtistIds.contains(artist.id) }
-                    .forEach { artist ->
-                        resolved += artist.songIds
-                    }
-                resolved
             }
-            val selectedSongs = uiState.songs.filter { song -> selectedSongIdsForBatch.contains(song.id) }
+            val selectedSongs = if (uiState.activeTab == HomeTab.Folder) {
+                uiState.folderSongs.filter { song -> selectedSongIdsForBatch.contains(song.id) }
+            } else {
+                uiState.songs.filter { song -> selectedSongIdsForBatch.contains(song.id) }
+            }
             val deleteTargets = remember(selectedSongs) {
                 buildList {
                     selectedSongs.forEach { song ->
@@ -1087,17 +1126,6 @@ fun MusicTagApp(viewModel: MusicTagViewModel = viewModel()) {
                 onRun = { config ->
                     viewModel.runBatchAutoMatch(config)
                     showAutoMatchDialog = false
-                }
-            )
-        }
-
-        if (showWebTagConfigDialog) {
-            BatchAutoMatchDialog(
-                initialConfig = uiState.batchAutoMatchConfig,
-                onDismiss = { showWebTagConfigDialog = false },
-                onRun = { config ->
-                    viewModel.updateBatchAutoMatchConfig(config)
-                    showWebTagConfigDialog = false
                 }
             )
         }

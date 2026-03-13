@@ -77,7 +77,8 @@ fun SettingsScreen(
     onRequestAllFilesAccess: () -> Unit,
     onToggleTab: (HomeTab, Boolean) -> Unit,
     onRefreshMediaStore: () -> Unit,
-    onClearTagHistory: () -> Unit
+    onClearTagHistory: () -> Unit,
+    onClearLocalTagCache: () -> Unit
 ) {
     var currentPageName by rememberSaveable { mutableStateOf(SettingsPage.Root.name) }
     var showWebSearchLimitDialog by rememberSaveable { mutableStateOf(false) }
@@ -474,6 +475,9 @@ fun SettingsScreen(
                     )
                     OutlinedButton(onClick = onClearTagHistory, modifier = Modifier.fillMaxWidth()) {
                         Text("Clear all tags history")
+                    }
+                    OutlinedButton(onClick = onClearLocalTagCache, modifier = Modifier.fillMaxWidth()) {
+                        Text("Clear local tag cache")
                     }
                 }
             }

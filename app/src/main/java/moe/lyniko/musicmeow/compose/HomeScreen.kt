@@ -161,11 +161,11 @@ fun HomeScreen(
                 currentFolder = uiState.currentFolder,
                 folderItems = sortFolders(
                     filterFolders(uiState.folderItems, uiState.searchQuery),
-                    uiState.songs.associateBy { song -> song.path },
+                    uiState.folderSongs.associateBy { song -> song.path },
                     uiState.sortOption
                 ),
                 showFolderImage = uiState.settings.showFolderImage,
-                songs = uiState.songs,
+                songs = uiState.folderSongs,
                 selectedSongIds = uiState.selectedSongIds,
                 selectionMode = uiState.selectionMode,
                 showSongCover = uiState.settings.showFileTagsImage,
@@ -184,6 +184,7 @@ fun HomeScreen(
                 bookmarks = uiState.bookmarks,
                 listState = folderListState,
                 isRefreshing = uiState.isRefreshing,
+                isCoverPreloading = uiState.isFolderCoverPreloading,
                 onRefresh = onRefreshCurrentFolder
             )
 
@@ -251,6 +252,7 @@ private fun FolderTab(
     bookmarks: Set<String>,
     listState: LazyListState,
     isRefreshing: Boolean,
+    isCoverPreloading: Boolean,
     onRefresh: () -> Unit
 ) {
     val songsByPath = remember(songs) { songs.associateBy { song -> song.path } }
@@ -372,19 +374,38 @@ private fun FolderTab(
                     } else {
                         val matchedSong = songsByPath[item.path]
                         if (matchedSong != null) {
+                            if (matchedSong.isLocal && !matchedSong.tagLoaded) {
+                                ListItem(
+                                    headlineContent = { Text(item.name) },
+                                    supportingContent = { Text("Loading tags...") },
+                                    leadingContent = {
+                                        androidx.compose.foundation.layout.Spacer(
+                                            modifier = Modifier.size(48.dp)
+                                        )
+                                    },
+                                    trailingContent = {
+                                        IconButton(onClick = {}, enabled = false) {
+                                            Icon(Icons.Default.MoreVert, contentDescription = null)
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                HorizontalDivider()
+                                return@itemsIndexed
+                            }
                             val canLoadArtwork = shouldLoadArtworkAtIndex(index, firstVisibleIndex)
                             val loadOrder = artworkLoadOrder(index, firstVisibleIndex)
                             val isSelected = selectedSongIds.contains(matchedSong.id)
                             val tagBitmap = rememberImageBitmap(
                                 bytes = matchedSong.tag.coverArtBytes,
                                 maxDimension = 128,
-                                allowAsyncDecode = canLoadArtwork,
+                                allowAsyncDecode = canLoadArtwork && !isCoverPreloading,
                                 loadOrder = loadOrder
                             )
                             val fileCoverBitmap = if (tagBitmap == null && showSongCover) {
                                 rememberFileCoverBitmap(
                                     songPath = matchedSong.path,
-                                    allowAsyncLoad = canLoadArtwork,
+                                    allowAsyncLoad = canLoadArtwork && !isCoverPreloading,
                                     loadOrder = loadOrder
                                 )
                             } else {
@@ -394,7 +415,7 @@ private fun FolderTab(
                             SongListItemWithMenu(
                                 song = matchedSong,
                                 coverBitmap = if (showSongCover) coverBitmap else null,
-                                hasImageData = showSongCover && (matchedSong.tag.coverArtBytes != null || coverBitmap != null),
+                                hasImageData = showSongCover,
                                 isSelected = isSelected,
                                 onClick = { onSongClick(matchedSong) },
                                 onLongClick = { onSongLongClick(matchedSong) },
@@ -500,7 +521,7 @@ private fun SongTab(
                 SongListItemWithMenu(
                     song = song,
                     coverBitmap = if (showTagImage) coverBitmap else null,
-                    hasImageData = showTagImage && (song.tag.coverArtBytes != null || coverBitmap != null),
+                    hasImageData = showTagImage,
                     isSelected = isSelected,
                     onClick = { onSongClick(song) },
                     onLongClick = { onSongLongClick(song) },
@@ -624,7 +645,7 @@ fun ScopedSongsScreen(
                 SongListItemWithMenu(
                     song = song,
                     coverBitmap = coverBitmap,
-                    hasImageData = song.tag.coverArtBytes != null || coverBitmap != null,
+                    hasImageData = true,
                     isSelected = isSelected,
                     onClick = { onSongClick(song) },
                     onLongClick = { onSongLongClick(song) },
@@ -691,7 +712,7 @@ private fun AlbumTab(
                     leadingContent = {
                         CoverThumb(
                             bitmap = albumBitmap,
-                            hasImageData = showAlbumArtImage && (album.coverArtBytes != null || albumBitmap != null),
+                            hasImageData = showAlbumArtImage,
                             fallbackIcon = Icons.Default.Album
                         )
                     },
